@@ -140,19 +140,34 @@ def main() -> int:
             return 0
 
         # ---- 真的执行 ----
-        now = sqlite3.datetime  # noqa: F841
         stamp = "2026-12-01 清理抓错房间"
-        ids = [d["id"] for d in dirty]
-        if ids:
-            qs = ",".join("?" * len(ids))
+        # 已对外发出去的（commented/messaged）**保留原状态** ——
+        # 那是既成事实，不能因为作废就把历史抹了；只补一条标注。
+        # 还没触达的才置 skipped，免得继续排队去骚扰那些人。
+        to_skip = [d["id"] for d in dirty
+                   if d["outreach_status"] not in ("commented", "messaged")]
+        consumed_ids = [d["id"] for d in dirty
+                        if d["outreach_status"] in ("commented", "messaged")]
+        if to_skip:
+            qs = ",".join("?" * len(to_skip))
             conn.execute(
                 f"UPDATE leads SET outreach_status='skipped', "
                 f"    outreach_note=COALESCE(NULLIF(outreach_note,''), ?), "
                 f"    updated_at=datetime('now','localtime') "
                 f"WHERE id IN ({qs})",
-                [stamp] + ids,
+                [stamp] + to_skip,
             )
-        print(f"✅ 已作废 {len(ids)} 条线索（outreach_status=skipped，标注原因）")
+        if consumed_ids:
+            qs = ",".join("?" * len(consumed_ids))
+            conn.execute(
+                f"UPDATE leads SET "
+                f"    outreach_note=COALESCE(NULLIF(outreach_note,''), ?), "
+                f"    updated_at=datetime('now','localtime') "
+                f"WHERE id IN ({qs})",
+                [stamp] + consumed_ids,
+            )
+        print(f"✅ 已作废 {len(to_skip)} 条未触达线索（outreach_status=skipped）")
+        print(f"ℹ️  {len(consumed_ids)} 条已对外发出的保留原状态，只补了标注（不抹事实）")
 
         if args.drop_comments:
             cur = conn.execute(
