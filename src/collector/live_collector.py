@@ -181,6 +181,7 @@ class LiveCollector:
         on_status_change: Optional[callable] = None,
         on_viewer_count_update: Optional[callable] = None,
         on_stop_requested: Optional[callable] = None,  # 房间离线时通知停止采集
+        on_room_mismatch: Optional[callable] = None,  # 连错房间时通知（2026-12-01 加）
         monitor_name: str = "",
         anchor_name: str = "",
         anchor_id: str = "",
@@ -199,9 +200,15 @@ class LiveCollector:
         self.on_status_change = on_status_change
         self.on_viewer_count_update = on_viewer_count_update
         self.on_stop_requested = on_stop_requested
+        self.on_room_mismatch = on_room_mismatch
         self.monitor_name = monitor_name
         self.anchor_name = anchor_name
         self.anchor_id = anchor_id
+        # ---- 房间主题体检的采样计数（2026-12-01 加）----
+        self._topic_sample = 0
+        self._topic_car = 0
+        self._topic_game = 0
+        self._topic_mismatch = False
         self._ws = None
         self._running = False
         self._task: Optional[asyncio.Task] = None
@@ -1675,6 +1682,23 @@ class LiveCollector:
                 self._stats["chat_count"] += 1
                 log.info(f"💬 [{short_id or display_id or internal_id}/{user_name}]: {content}")
 
+                # ---- 房间主题体检（2026-12-01 加）----
+                #
+                # 为什么要在采集侧也查一遍：
+                # 2026-11-30 实测，采集器连到了**王者荣耀直播间**，
+                # 7893 条游戏弹幕被当成自家直播间的弹幕收了进来。
+                # 判定侧（rule_scorer 的领域闸）能挡住「不建线索」，
+                # 但采集侧还得能**当场发现连错房间**并停下来 + 告诉人，
+                # 否则只是「安静地不建线索」，用户根本不知道系统抓错了。
+                #
+                # 判据（宁可漏判，不可误杀）：
+                #   连续采样够多条之后，若「一条汽车词都没有」且「游戏/娱乐词很多」
+                #   → 这个直播间根本不是卖车的 → 停。
+                #   汽车直播间前几条全是「哈哈」「主播好」这种 → car=0 但 game=0 → 不停。
+                if self._check_room_topic(content):
+                    self._room_topic_mismatch(content)
+                    return
+
             elif method == 'WebcastGiftMessage':
                 # 礼物消息
                 gift_msg = dy_pb2.GiftMessage()
@@ -1940,6 +1964,72 @@ class LiveCollector:
                 except Exception as e:
                     log.error(f"评论回调异常: {e}")
     
+    # ---- 房间主题体检（2026-12-01 加）----
+    #
+    # 为什么采集侧也要查一遍：
+    # 2026-11-30 实测，采集器连到了**王者荣耀直播间**（web_rid=82485729980 →
+    # room_id=7713910190495501091，页面分区写着「王者荣耀 / 竞技游戏」），
+    # 7893 条游戏弹幕被当成自家直播间的弹幕收了进来，
+    # 其中 109 条被判成线索，46 条已经对外发了留言/私信。
+    #
+    # 判定侧（rule_scorer 的领域闸）能挡住「不建线索」，
+    # 但采集侧还得能**当场发现连错房间并停下来 + 告诉人**——
+    # 否则只是「安静地不建线索」，用户根本不知道系统抓错了。
+    _TOPIC_SAMPLE_MIN = 10   # 至少采到这么多条才下判断
+    _TOPIC_GAME_MIN = 6      # 游戏/娱乐词至少这么多条才判「不是卖车的」
+
+    def _check_room_topic(self, content: str) -> bool:
+        """这条弹幕是否说明「这个直播间根本不是卖车的」
+
+        判据（宁可漏判，不可误杀）：
+          · 采样条数够（≥10）
+          · **一条汽车词都没有**
+          · 游戏/娱乐词很多（≥6 条）
+
+        汽车直播间开局几条往往是「哈哈」「主播好」这种 → game=0 → 不会触发。
+        """
+        if self._topic_mismatch:
+            return True
+        text = (content or "").strip()
+        if not text:
+            return False
+
+        from ..intelligence.rule_scorer import (
+            _CAR_CORE_RE, _GAME_STRONG_RE, _GAME_WEAK_RE,
+        )
+
+        self._topic_sample += 1
+        if _CAR_CORE_RE.search(text):
+            self._topic_car += 1
+            return False
+        if _GAME_STRONG_RE.search(text) or _GAME_WEAK_RE.search(text):
+            self._topic_game += 1
+
+        if self._topic_sample < self._TOPIC_SAMPLE_MIN:
+            return False
+        return self._topic_car == 0 and self._topic_game >= self._TOPIC_GAME_MIN
+
+    def _room_topic_mismatch(self, content: str) -> None:
+        """连错房间了 → 停采集 + 明确告诉人（**不能静默**）"""
+        self._topic_mismatch = True
+        msg = (
+            f"这个直播间不是卖车的（采样 {self._topic_sample} 条："
+            f"汽车相关 {self._topic_car} 条、游戏/娱乐 {self._topic_game} 条）"
+            f"，已停止采集"
+        )
+        log.error(f"🚨 直播间主题不符：{msg}｜最后一条：{content[:40]!r}")
+        self._notify_status(False, "房间主题不符：不是卖车的直播间")
+        if self.on_room_mismatch:
+            try:
+                cb = self.on_room_mismatch
+                if asyncio.iscoroutinefunction(cb):
+                    asyncio.create_task(cb(msg))
+                else:
+                    cb(msg)
+            except Exception as e:
+                log.error(f"房间主题不符回调失败: {e}")
+        self._running = False
+
     def _notify_status(self, connected: bool, msg: str):
         """通知连接状态变化"""
         if self.on_status_change:

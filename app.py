@@ -422,11 +422,37 @@ async def start_collection(room_id: str, sec_id: str, anchor_name: str):
         else:
             log.debug(f"⏭️ 忽略较小的人数 {count}（当前 {current}）")
     
+    # 连错房间回调（2026-12-01 加）
+    def on_room_mismatch(reason: str):
+        """采集器发现「这个直播间根本不是卖车的」→ 停 + 飞书告警
+
+        2026-11-30 实测踩过：采集器连到了**王者荣耀直播间**，
+        游戏弹幕被当成自家直播间的弹幕收了 7893 条，
+        109 条变成线索、46 条已经对外发了留言/私信。
+        这种事**必须让人知道**，不能只在日志里悄悄发生。
+        """
+        log.error(f"🚨 [{monitor_name}] 直播间主题不符：{reason}")
+        try:
+            state.monitor_states[sec_id]["status"] = "idle"
+            state.monitor_states[sec_id]["error_message"] = "房间主题不符（不是卖车的直播间）"
+        except Exception:
+            pass
+        try:
+            asyncio.create_task(_notify_room_mismatch(monitor_name, reason))
+        except Exception as e:
+            log.error(f"发起房间主题不符告警失败: {e}")
+        # 立刻停掉这个房间的采集（别再收垃圾弹幕）
+        try:
+            asyncio.create_task(stop_collection(room_id))
+        except Exception as e:
+            log.error(f"停止异常房间采集失败: {e}")
+
     collector = LiveCollector(
         on_comment=on_new_comment,
         on_status_change=lambda c, m: on_status_change(c, m),
         on_viewer_count_update=lambda c, rid=None: on_viewer_count_update(c, rid),
         on_stop_requested=lambda: stop_collection(room_id),
+        on_room_mismatch=lambda m: on_room_mismatch(m),
         monitor_name=monitor_name,
         anchor_name=anchor_name,
         anchor_id=sec_id,
@@ -645,6 +671,52 @@ def main():
         viewport="width=device-width, initial-scale=1",
         storage_secret="douyin-ppp-secret-2024",
     )
+
+
+async def _notify_room_mismatch(monitor_name: str, reason: str) -> None:
+    """连错直播间 → 飞书群机器人红卡片（2026-12-01 加）
+
+    为什么必须发：
+    2026-11-30 实测，采集器连到了**王者荣耀直播间**，
+    游戏弹幕被当成自家直播间的弹幕收了 7893 条，
+    其中 109 条变成线索，**46 条已经对外发了留言/私信**（给游戏玩家发汽车广告）。
+    这种事如果只在日志里发生，用户永远不会知道，只能等发现线索不对时去查。
+    """
+    try:
+        from src.config import get_config
+        from src.notify.feishu import FeishuNotifier
+
+        n = get_config().notify
+        if not (getattr(n, "risk_webhook_enabled", False)
+                and (getattr(n, "risk_webhook_url", "") or "").strip()):
+            log.warning("没配飞书通知渠道，房间主题不符只能记日志")
+            return
+        notifier = FeishuNotifier(
+            webhook_url=n.risk_webhook_url,
+            secret=getattr(n, "risk_webhook_secret", "") or "",
+        )
+        await notifier.send_risk_card(
+            title="🚨 抓错直播间了：已停止采集",
+            reason=(
+                f"账号 **{monitor_name}** 这次连到的直播间**根本不是卖车的**"
+                f"（{reason}）。\n\n"
+                f"这个房间的弹幕已经**全部丢弃**，不会变成线索，"
+                f"也不会再给里面的人发任何留言。"
+            ),
+            steps=(
+                "**这不是账号被限流，也不是验证码**，不用扫码登录。\n"
+                "是「找直播间」这一步找错了房间（抖音页面上的第一个直播链接\n"
+                "不一定是这个账号自己的）。\n\n"
+                "怎么办：\n"
+                "1. 不用管，系统已经停掉这个房间，等下轮检测重新找\n"
+                "2. 如果反复出现同一个房间串号，告诉我，我去修「找直播间」的逻辑\n"
+                "3. 已经收进来的脏线索我会清掉（不会去骚扰那些人）"
+            ),
+            at_open_id=(getattr(n, "risk_at_open_id", "") or "").strip(),
+            who=f"账号 {monitor_name}",
+        )
+    except Exception as e:
+        log.error(f"房间主题不符飞书告警失败: {e}")
 
 
 async def _notify_blind(recovered: bool, rendered: int = 0, total: int = 0,
