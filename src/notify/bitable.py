@@ -562,6 +562,33 @@ class BitableWriter:
             }
         return out
 
+    async def get_records(self, record_ids: list[str]) -> dict[str, dict]:
+        """按 record_id 取记录 → {record_id: {字段名: 值}}
+
+        给「对账」用：只查关心的那几条记录，不用拉全表。
+        """
+        out: dict[str, dict] = {}
+        if not self.is_configured:
+            return out
+        for rid in (record_ids or []):
+            rid = str(rid or "").strip()
+            if not rid:
+                continue
+            url = (f"{_API_BASE}/bitable/v1/apps/{self.app_token}"
+                   f"/tables/{self.table_id}/records/{rid}")
+            try:
+                async with httpx.AsyncClient(timeout=self.timeout) as client:
+                    resp = await client.get(url, headers=await self._headers())
+                    data = resp.json()
+                if data.get("code") != 0:
+                    continue
+                rec = (data.get("data") or {}).get("record") or {}
+                fields = rec.get("fields") or {}
+                out[rid] = {str(k): _cell_text(v) for k, v in fields.items()}
+            except Exception as e:
+                log.warning(f"[多维表格] 读取记录 {rid} 失败: {e}")
+        return out
+
     # ============================================================
     # 对外入口
     # ============================================================
@@ -1020,6 +1047,53 @@ class LarkCliBitableWriter:
                 "处理状态": _cell_text(row[i_st]) if 0 <= i_st < len(row) else "",
                 "触达状态": _cell_text(row[i_os]) if 0 <= i_os < len(row) else "",
             }
+        return out
+
+    async def get_records(self, record_ids: list[str]) -> dict[str, dict]:
+        """按 record_id 批量取记录 → {record_id: {字段名: 值}}
+
+        给「对账」用：只查关心的那几条记录，不用拉全表
+        （全表已经上千条，拉全表既慢又没必要）。
+        """
+        out: dict[str, dict] = {}
+        ids = [str(r or "").strip() for r in (record_ids or [])]
+        ids = [r for r in ids if r]
+        for i in range(0, len(ids), 50):
+            batch = ids[i:i + 50]
+            try:
+                data = await self._run(
+                    ["base", "+record-get",
+                     "--base-token", self.app_token,
+                     "--table-id", self.table_id],
+                    {"record_id_list": batch},
+                )
+            except Exception as e:
+                log.warning(f"[多维表格] 读取记录失败（{len(batch)} 条）: {e}")
+                continue
+            d = data.get("data") or {}
+            names = [str(n) for n in (d.get("fields") or [])]
+            rids = d.get("record_id_list") or []
+            rows = d.get("data") or []
+            if rids and rows:
+                # 矩阵形态：字段名 + 每行数组
+                for rid, row in zip(rids, rows):
+                    out[str(rid)] = {
+                        n: _cell_text(v) for n, v in zip(names, row)
+                    }
+                continue
+            # 兜底：逐条形态 {"record_id": ..., "fields": {...}}
+            items = d.get("items") or d.get("records") or []
+            if isinstance(items, dict):
+                items = [items]
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                rid = str(item.get("record_id") or "")
+                fields = item.get("fields") or {}
+                if rid:
+                    out[rid] = {
+                        str(k): _cell_text(v) for k, v in fields.items()
+                    }
         return out
 
     # ============================================================

@@ -86,6 +86,8 @@ class AppState:
         self._outreach_auto_task: asyncio.Task | None = None
         # 「今天有弹幕却 0 线索」看门狗（2026-12-13 加）
         self._zero_lead_watchdog_task: asyncio.Task | None = None
+        # 联系方式对账（本地有电话 → 飞书「联系方式」列空着就补上）
+        self._contact_sync_task: asyncio.Task | None = None
 
 
 state = AppState()
@@ -324,6 +326,56 @@ async def flush_loop():
         except Exception as e:
             log.error(f"刷写循环异常: {e}")
             await asyncio.sleep(5)
+
+
+async def contact_sync_loop():
+    """定期对账「联系方式」：本地有电话、飞书表里是空的 → 补进去
+
+    为什么需要这个（2026-12-13 实测）
+    --------------------------------
+    电话是最值钱的线索，但销售看的是**飞书表**的「联系方式」列。
+    以前写这一列只有触达 worker 顺手做（写失败只记一行日志），
+    而回填脚本只写本地库 → 22 个电话里有 **2 个**从没进过飞书表，
+    销售根本不知道这些客户留过电话。
+
+    这里定期对账：
+      · 只补**飞书里是空的**（销售手工改过的号码不动）
+      · 幂等（飞书里有了就不写）
+      · 失败只记日志，不影响别的任务
+    """
+    config = get_config()
+    await asyncio.sleep(90)          # 启动后先缓一会儿，别跟启动期抢资源
+    # ⚠️ 不用 `or 默认值` 那个写法 —— 0 会被吞成默认值（这坑踩过）
+    iv = int(getattr(config.notify, "contact_sync_interval_minutes", 30))
+    if iv <= 0:
+        iv = 30
+    interval = iv * 60
+
+    while True:
+        try:
+            from src.notify.bitable import get_bitable_writer
+            from src.notify.contact_sync import reconcile_contacts
+
+            if not get_config().notify.bitable_enabled:
+                log.info("[联系方式对账] 多维表格没开，跳过")
+                return
+            writer = get_bitable_writer(get_config())
+            result = await reconcile_contacts(
+                db=state.db, writer=writer, log_func=log.info
+            )
+            if result.get("missing"):
+                log.warning(
+                    f"📞 联系方式对账：飞书端缺 {result['missing']} 条，"
+                    f"已补 {result.get('fixed', 0)} 条，失败 {result.get('failed', 0)} 条"
+                )
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            log.error(f"[联系方式对账] 异常: {e}")
+        try:
+            await asyncio.sleep(interval)
+        except asyncio.CancelledError:
+            break
 
 
 async def bitable_pull_loop():
@@ -986,6 +1038,12 @@ async def on_startup():
             bitable_pull_loop(), name="bitable-pull-loop"
         )
         log.info("飞书表状态回拉任务已启动")
+
+        # 联系方式对账（本地有电话 → 飞书「联系方式」列空着就补上）
+        state._contact_sync_task = loop.create_task(
+            contact_sync_loop(), name="contact-sync-loop"
+        )
+        log.info("联系方式对账任务已启动")
     else:
         log.info("飞书表状态回拉任务未启动（多维表格未启用）")
 
@@ -1329,6 +1387,14 @@ async def on_shutdown():
 
     if state._bitable_pull_task and not state._bitable_pull_task.done():
         state._bitable_pull_task.cancel()
+
+    # 联系方式对账
+    if state._contact_sync_task and not state._contact_sync_task.done():
+        state._contact_sync_task.cancel()
+        try:
+            await state._contact_sync_task
+        except asyncio.CancelledError:
+            pass
 
     if state._outreach_auto_task and not state._outreach_auto_task.done():
         state._outreach_auto_task.cancel()

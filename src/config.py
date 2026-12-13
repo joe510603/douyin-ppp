@@ -290,6 +290,10 @@ class NotifyConfig(BaseModel):
     # 多久把飞书表里销售改过的状态拉回本地（分钟）。
     # 「处理状态」「触达状态」是双向字段：销售在飞书改，本地也要跟着变。
     bitable_pull_interval_minutes: int = 5
+    # 多久对账一次「联系方式」（分钟）：
+    # 本地有电话、飞书表里却是空的 → 补进去。
+    # 销售只看飞书表的「联系方式」列，那列空着 = 这个客户留过电话没人知道。
+    contact_sync_interval_minutes: int = 30
 
 
 class OutreachConfig(BaseModel):
