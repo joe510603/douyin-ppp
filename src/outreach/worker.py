@@ -1931,6 +1931,44 @@ class OutreachWorker:
         if record_id:
             self._feishu.push(record_id, {"联系方式": m_value})
 
+        # ---- 简介里的**新电话** → 飞书告警（用户 2026-12-13 要求）----
+        #
+        # 简介来源的电话以前只在飞书表的「联系方式」列里躺着，
+        # **没人会主动去看那一列** —— 电话是最值钱的线索（能马上打），
+        # 必须主动推给用户。
+        #
+        # 这里天然就是「新的」：``set_contact`` 返回 changed=True，
+        # 说明这个类型以前**没有**（同类不覆盖、不同类才追加）。
+        self._notify_profile_phone(lead, c)
+
+    def _notify_profile_phone(self, lead: dict, c) -> None:
+        """简介里拿到新电话 → 告警群 @ 一下（失败只记日志，不影响触达）"""
+        try:
+            if not getattr(self.cfg.notify, "alert_new_phone", True):
+                return
+            phone = getattr(c, "phone", "") or ""
+            if not phone:
+                return
+            from ..notify.alerts import notify_new_phone
+
+            ok, err = _run_coro_blocking(
+                notify_new_phone(
+                    phone=phone,
+                    nickname=lead.get("nickname") or "",
+                    display_id=lead.get("display_id") or "",
+                    intent_level=lead.get("intent_level") or "",
+                    source=f"主页简介（{lead.get('monitor_name') or '未知直播间'}）",
+                    comment="",
+                ),
+                timeout=30,
+            )
+            if ok:
+                self.log(f"  📞 新电话已通知：{phone}")
+            else:
+                self.log(f"  （新电话通知没发出去：{err}）")
+        except Exception as e:
+            self.log(f"  （新电话通知异常：{str(e)[:60]}）")
+
     # ============================================================
     # 私信兜底：没作品 → 改发私信
     # ============================================================

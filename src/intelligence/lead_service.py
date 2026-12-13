@@ -293,6 +293,18 @@ class LeadService:
             # 通知失败**绝不能**影响线索落库 —— 这里只记日志
             log.warning(f"即时触达通知失败（不影响线索落库）: {e}")
 
+        # ---- 新电话 → 飞书告警（用户 2026-12-13 要求）----
+        #
+        # 客户主动留电话是最值钱的线索：销售能**马上打过去**，
+        # 不用等系统慢慢触达、也不用等他自己回私信。
+        #
+        # 只在「这个号码**第一次**出现」时报 ——
+        # 同一个人后面又说一遍号码、老线索补上号码，都不用再报（否则会刷屏）。
+        try:
+            await self._maybe_notify_new_phone(db, lead, contact, comment)
+        except Exception as e:
+            log.warning(f"新电话通知失败（不影响线索落库）: {e}")
+
         # 是否需要推飞书
         if not self.config.lead.realtime_push:
             return
@@ -305,6 +317,49 @@ class LeadService:
             return
 
         await self._push(lead, db)
+
+    async def _maybe_notify_new_phone(self, db, lead: Lead, contact, comment) -> None:
+        """客户在弹幕里留了电话 → 飞书告警群 @ 一下
+
+        「新」的判据：**这个号码在库里是第一次出现**。
+        同一个人重复说、老线索后来才补上号码 → 不报（避免刷屏）。
+
+        通知失败只记日志，**绝不能**影响线索落库/触达。
+        """
+        if not getattr(self.config.notify, "alert_new_phone", True):
+            return
+        phone = getattr(contact, "phone", "") or ""
+        if not phone:
+            return
+
+        # 这个号码以前有没有出现过？（排除当前这条自己）
+        try:
+            cur = await db._db.execute(
+                "SELECT COUNT(*) FROM leads WHERE contact_value LIKE ? AND id != ?",
+                [f"%{phone}%", lead.id or -1],
+            )
+            row = await cur.fetchone()
+            existed = int(row[0]) if row else 0
+        except Exception as e:
+            log.warning(f"查号码是否已出现过失败: {e}")
+            return
+        if existed > 0:
+            return
+
+        from ..notify.alerts import notify_new_phone
+
+        ok, err = await notify_new_phone(
+            phone=phone,
+            nickname=lead.nickname or "",
+            display_id=lead.display_id or "",
+            intent_level=lead.intent_level or "",
+            source=f"弹幕（{lead.monitor_name or '未知直播间'}）",
+            comment=(getattr(comment, "content", "") or "")[:80],
+        )
+        if ok:
+            log.info(f"📞 新电话已通知：{phone}（{lead.nickname or '匿名'}）")
+        else:
+            log.warning(f"新电话通知没发出去: {err}")
 
     async def _push(self, lead: Lead, db):
         """推送到飞书群"""

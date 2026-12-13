@@ -84,6 +84,8 @@ class AppState:
         self._bitable_pull_task: asyncio.Task | None = None
         # 自动触达调度（定时自动跑，不用人守着点按钮）
         self._outreach_auto_task: asyncio.Task | None = None
+        # 「今天有弹幕却 0 线索」看门狗（2026-12-13 加）
+        self._zero_lead_watchdog_task: asyncio.Task | None = None
 
 
 state = AppState()
@@ -826,6 +828,96 @@ async def _notify_blind(recovered: bool, rendered: int = 0, total: int = 0,
         log.warning(f"[检测自检] 发飞书通知失败: {e}")
 
 
+async def zero_lead_watchdog_loop():
+    """看门狗：「今天有弹幕却一条线索都没有」→ 飞书告警
+
+    每 10 分钟查一次。判据（不是「线索数=0」，那个晚上不开播也会命中）：
+
+        今天的**聊天弹幕**数 ≥ 阈值   且   今天新建线索数 == 0
+
+    防抖：
+      · 连续 2 次检查都命中才报（避免某个瞬间的抖动）
+      · 一天最多报一次（报完就记住当天报过了）
+      · 「报过」的状态放在内存里 —— 服务重启后会重新开始计数，
+        但一天最多报一次这个约束也一起重置了，重启后如果还坏着，
+        再报一次是合理的（重启本来就把状态清了）
+
+    为什么不放 DB：这是个「当前状态」而不是「历史事实」，
+    重启后重新判断比读旧记录更准。
+    """
+    from src.config import get_config
+
+    hits = 0
+    last_alert_day = ""
+    while True:
+        try:
+            await asyncio.sleep(600)
+            cfg = get_config()
+            if not getattr(cfg.notify, "alert_zero_leads", True):
+                continue
+            min_chats = int(getattr(cfg.notify, "alert_zero_leads_min_chats", 30) or 30)
+
+            chat_count, lead_count = await _count_today_chats_and_leads()
+            if chat_count >= min_chats and lead_count == 0:
+                hits += 1
+                day = datetime.now().strftime("%Y-%m-%d")
+                log.warning(
+                    f"⚠️ 零线索看门狗命中第 {hits} 次："
+                    f"今天聊天弹幕 {chat_count} 条，但线索 0 条（阈值 {min_chats}）"
+                )
+                if hits >= 2 and day != last_alert_day:
+                    from src.notify.alerts import notify_no_leads_today
+
+                    ok, err = await notify_no_leads_today(chat_count, min_chats)
+                    if ok:
+                        log.error(f"🚨 已发飞书告警：今天 {chat_count} 条弹幕、0 条线索")
+                        last_alert_day = day
+                    else:
+                        log.error(f"🚨 零线索告警发送失败: {err}")
+            else:
+                if hits:
+                    log.info("✅ 零线索看门狗恢复正常")
+                hits = 0
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.warning(f"零线索看门狗异常: {e}")
+
+
+async def _count_today_chats_and_leads() -> tuple[int, int]:
+    """今天（本地时区）的聊天弹幕数 + 新建线索数
+
+    注意 collected_at 的格式有带 'T' 的也有带空格的，
+    所以用 ``substr(replace(...))`` 统一成 'YYYY-MM-DD HH:MM:SS' 再比。
+    """
+    from src.storage.db_storage import get_db
+
+    db = get_db()
+    if not db or not getattr(db, "_db", None):
+        return 0, 0
+    today = datetime.now().strftime("%Y-%m-%d")
+    try:
+        cur = await db._db.execute(
+            "SELECT COUNT(*) FROM live_comments "
+            "WHERE substr(replace(collected_at,'T',' '),1,10) = ? "
+            "  AND message_type = 'WebcastChatMessage'",
+            [today],
+        )
+        row = await cur.fetchone()
+        chats = int(row[0]) if row else 0
+    except Exception:
+        chats = 0
+    try:
+        cur = await db._db.execute(
+            "SELECT COUNT(*) FROM leads WHERE substr(created_at,1,10) = ?", [today]
+        )
+        row = await cur.fetchone()
+        leads = int(row[0]) if row else 0
+    except Exception:
+        leads = 0
+    return chats, leads
+
+
 async def on_startup():
     """NiceGUI 启动后回调 — 初始化业务组件并启动调度"""
     await initialize()
@@ -836,6 +928,21 @@ async def on_startup():
     # 启动调度任务
     loop = asyncio.get_event_loop()
     state._flush_task = loop.create_task(flush_loop(), name="flush-loop")
+
+    # ---- 「今天有弹幕却一条线索都没有」看门狗（2026-12-13 加）----
+    #
+    # 为什么要专门加一个看门狗：
+    # 12-08 11:04 起，采集器里一个未定义的方法让**每一条聊天弹幕**处理时抛异常，
+    # 被 except 吞掉 → 弹幕不入库 → 不建线索 → 飞书表里空空如也。
+    # **日志里有 ERROR，但没人看** → 静默丢了两天半、1703 条弹幕，
+    # 用户是在飞书表里发现「昨天没线索」才知道的。
+    #
+    # 判据不是「今天线索数为 0」（晚上不开播很正常），
+    # 而是「**今天有聊天弹幕、却一条线索都没有**」。
+    state._zero_lead_watchdog_task = loop.create_task(
+        zero_lead_watchdog_loop(), name="zero-lead-watchdog"
+    )
+    log.info("零线索看门狗已启动（每 10 分钟查一次）")
 
     # 回拉飞书表里销售改过的状态（双向字段的另一条腿）
     if get_config().notify.bitable_enabled:
@@ -1191,6 +1298,14 @@ async def on_shutdown():
         state._outreach_auto_task.cancel()
         try:
             await state._outreach_auto_task
+        except asyncio.CancelledError:
+            pass
+
+    # 零线索看门狗
+    if state._zero_lead_watchdog_task and not state._zero_lead_watchdog_task.done():
+        state._zero_lead_watchdog_task.cancel()
+        try:
+            await state._zero_lead_watchdog_task
         except asyncio.CancelledError:
             pass
 

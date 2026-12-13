@@ -242,6 +242,19 @@ class NotifyConfig(BaseModel):
     # 要 @ 谁的 open_id（留空就只发卡片不 @ 人）
     risk_at_open_id: str = ""
 
+    # ---- 业务告警（2026-12-13 加）----
+    #
+    # 「拿到新电话」和「今天有弹幕却 0 线索」这两件事，
+    # 都得**主动**告诉人 —— 邮件/表格里的状态没人会主动去看，
+    # 而这两件事漏掉的代价分别是「少一个能马上打的客户」和「整天的线索全丢」。
+    #
+    # 都走告警群（risk_webhook）：那个群验证过「手机上会推、@ 会强提醒」。
+    alert_new_phone: bool = True
+    alert_zero_leads: bool = True
+    # 「今天有弹幕却 0 线索」告警的触发门槛：
+    # 今天的聊天弹幕少于这个数就不查（弹幕太少时 0 线索是正常的）。
+    alert_zero_leads_min_chats: int = 30
+
     # ---- 多维表格（线索表）----
     bitable_enabled: bool = False
     bitable_app_id: str = ""       # 企业自建应用 App ID

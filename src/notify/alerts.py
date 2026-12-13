@@ -1,0 +1,192 @@
+"""值得立刻知道的两件事 —— 飞书群机器人告警
+
+1. **拿到新电话**（橙色卡片 + @）
+   客户主动留了联系方式 —— 弹幕里说的，或个人简介里写的。
+   这是**最值钱**的一类线索：销售能马上打过去，不用等系统慢慢触达。
+
+2. **今天有弹幕却一条线索都没有**（红色卡片 + @）
+   采集/判定链路坏了，而且是**无声无息**的坏。
+
+为什么都走「告警群」（``notify.risk_webhook_url``）
+------------------------------------------------
+那个群已经验证过两件事（都是实测踩出来的）：
+  · **群消息会推手机**，飞书私聊会话**不产生推送**（消息发得出去，人就是不知道）
+  · ``<at user_id="ou_xxx">`` 会触发强提醒（红点 + 横幅），普通群消息很容易被刷过去
+
+所以「要提醒我」= 告警群发卡片 + @ 你。
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Optional
+
+from ..utils.logger import get_logger
+
+log = get_logger("alerts")
+
+
+def _risk_notifier(config=None):
+    """取「告警群」的通知器（不是新线索推送那个 webhook）"""
+    from .feishu import FeishuNotifier
+
+    if config is None:
+        from ..config import get_config
+        config = get_config()
+    n = config.notify
+    if not (getattr(n, "risk_webhook_enabled", False)
+            and (getattr(n, "risk_webhook_url", "") or "").strip()):
+        return None
+    return FeishuNotifier(
+        webhook_url=n.risk_webhook_url,
+        secret=getattr(n, "risk_webhook_secret", "") or "",
+    )
+
+
+def _at_open_id(config=None) -> str:
+    if config is None:
+        from ..config import get_config
+        config = get_config()
+    return (getattr(config.notify, "risk_at_open_id", "") or "").strip()
+
+
+def _card(template: str, title: str, body_lines: list[str], at_open_id: str,
+          at_text: str) -> dict:
+    elements: list[dict] = [{
+        "tag": "div",
+        "text": {"tag": "lark_md", "content": "\n".join(body_lines)},
+    }]
+    if at_open_id:
+        elements.append({"tag": "hr"})
+        elements.append({
+            "tag": "div",
+            "text": {
+                "tag": "lark_md",
+                "content": f'<at user_id="{at_open_id}">{at_text}</at>',
+            },
+        })
+    return {
+        "config": {"wide_screen_mode": True},
+        "header": {
+            "template": template,
+            "title": {"tag": "plain_text", "content": title},
+        },
+        "elements": elements,
+    }
+
+
+# ============================================================
+# 1. 新电话
+# ============================================================
+
+_PHONE_RE = re.compile(r"(1\d{10})")
+
+
+def extract_phone_number(contact_value: str) -> str:
+    """从 contact_value（可能是「电话 138xxx」「微信 abc 电话 138xxx」）里取出手机号
+
+    取不到就返回空 —— 拿不到号码就别发通知（发个空电话更糟）。
+    """
+    m = _PHONE_RE.search(str(contact_value or ""))
+    return m.group(1) if m else ""
+
+
+async def notify_new_phone(
+    phone: str,
+    nickname: str = "",
+    display_id: str = "",
+    intent_level: str = "",
+    source: str = "",
+    comment: str = "",
+    at_open_id: str = "",
+) -> tuple[bool, str]:
+    """拿到新电话 → 告警群橙色卡片 + @
+
+    Args:
+        phone: 手机号（纯数字）
+        source: 这个电话是从哪来的（「弹幕」/「主页简介」）
+        comment: 客户当时说的原话（让人能判断是不是真客户）
+    """
+    phone = (phone or "").strip()
+    if not phone:
+        return False, "没有手机号"
+    try:
+        notifier = _risk_notifier()
+        if notifier is None:
+            return False, "没配告警群 webhook"
+        if not at_open_id:
+            at_open_id = _at_open_id()
+        lines = [
+            f"**📞 {phone}**",
+            f"**客户**：{nickname or '匿名'}（抖音号 {display_id or '无'}）",
+        ]
+        if intent_level:
+            lines.append(f"**意向**：{intent_level}")
+        if source:
+            lines.append(f"**来源**：{source}")
+        if comment:
+            lines.append(f"**原话**：{comment[:80]}")
+        lines.append("")
+        lines.append("客户主动留了电话，**可以马上打过去**。")
+        card = _card(
+            "orange",
+            "📞 拿到新电话了",
+            lines,
+            at_open_id,
+            "这个电话是新拿到的",
+        )
+        return await notifier.send_card(card)
+    except Exception as e:
+        log.error(f"新电话通知失败: {e}")
+        return False, str(e)
+
+
+# ============================================================
+# 2. 今天有弹幕却一条线索都没有
+# ============================================================
+
+async def notify_no_leads_today(
+    chat_count: int,
+    min_chats: int = 30,
+    at_open_id: str = "",
+) -> tuple[bool, str]:
+    """「今天有弹幕但一条线索都没有」→ 告警群红色卡片 + @
+
+    这个告警的由来（2026-12-10 实测）：
+    12-08 11:04 起，采集器里一个未定义的方法让**每一条聊天弹幕**处理时抛异常，
+    被 except 吞掉 → 弹幕不入库 → 不建线索 → 飞书表里空空如也。
+    日志里有 ERROR，但**没人看** → 静默丢了两天半、1703 条弹幕。
+
+    判据不是「今天线索数为 0」，而是「**今天有聊天弹幕、却一条线索都没有**」——
+    晚上不开播、没人说话是正常的，不该报警。
+    """
+    try:
+        notifier = _risk_notifier()
+        if notifier is None:
+            return False, "没配告警群 webhook"
+        if not at_open_id:
+            at_open_id = _at_open_id()
+        card = _card(
+            "red",
+            "🚨 今天有弹幕，却一条线索都没有",
+            [
+                f"今天已经收到 **{chat_count}** 条聊天弹幕（阈值 {min_chats} 条），"
+                f"但**一条线索都没建出来**。",
+                "",
+                "正常情况下这个数量至少该出几条线索。"
+                "如果弹幕都是真的、也都在聊车，那说明**判定或入库这一段坏了**。",
+                "",
+                "⚠️ 这种故障是**无声的**：日志里有 ERROR，但线索表和飞书表都只是「空」，"
+                "不主动查就发现不了。",
+                "",
+                "怎么办：\n"
+                "1. 我会去看日志确认（采集链路抛异常 / 判定口径变了 / 抓错直播间）\n"
+                "2. 在修好之前，**今天的线索基本是漏掉的**，不是「今天没人问」",
+            ],
+            at_open_id,
+            "今天的线索可能正在丢，请看一下",
+        )
+        return await notifier.send_card(card)
+    except Exception as e:
+        log.error(f"零线索告警发送失败: {e}")
+        return False, str(e)

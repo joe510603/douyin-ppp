@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""自测两个主动告警能不能真的发出去（2026-12-13）
+
+为什么需要这个脚本
+------------------
+告警最怕「以为在发，其实没发」——
+飞书 webhook 过期、群机器人被删、签名密钥改了，
+代码里都是静默成功，日志也只有一行 INFO。
+
+这个脚本**真的往告警群发一张卡片**，让你在手机上确认：
+红点、横幅、@ 提醒是不是都正常。
+
+用法
+----
+    # 测「新电话」卡片
+    .venv/bin/python scripts/test_alerts.py phone
+
+    # 测「零线索」卡片
+    .venv/bin/python scripts/test_alerts.py zero-leads
+
+    # 两个都测
+    .venv/bin/python scripts/test_alerts.py all
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+
+async def _test_phone() -> bool:
+    from src.notify.alerts import notify_new_phone
+
+    ok, err = await notify_new_phone(
+        phone="13800138000",
+        nickname="【测试】这是格式测试，不是真客户",
+        display_id="test_alert",
+        intent_level="high",
+        source="自测脚本",
+        comment="这是一张测试卡片，用来确认格式和 @ 提醒都正常",
+    )
+    print(f"{'✅' if ok else '❌'} 新电话卡片：{err or '已发出'}")
+    return ok
+
+
+async def _test_zero() -> bool:
+    from src.notify.alerts import notify_no_leads_today
+
+    ok, err = await notify_no_leads_today(chat_count=123, min_chats=30)
+    print(f"{'✅' if ok else '❌'} 零线索卡片：{err or '已发出'}")
+    return ok
+
+
+async def main() -> int:
+    which = (sys.argv[1] if len(sys.argv) > 1 else "all").lower()
+    results = []
+    if which in ("phone", "all"):
+        results.append(await _test_phone())
+    if which in ("zero-leads", "zero", "all"):
+        results.append(await _test_zero())
+    if not results:
+        print("用法：phone / zero-leads / all")
+        return 2
+    return 0 if all(results) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(asyncio.run(main()))
