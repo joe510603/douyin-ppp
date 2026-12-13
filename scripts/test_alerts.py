@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""自测两个主动告警能不能真的发出去（2026-12-13）
+"""自测三个主动告警能不能真的发出去（2026-12-13）
 
 为什么需要这个脚本
 ------------------
@@ -18,7 +18,10 @@
     # 测「零线索」卡片
     .venv/bin/python scripts/test_alerts.py zero-leads
 
-    # 两个都测
+    # 测「看门狗自己瞎了」卡片
+    .venv/bin/python scripts/test_alerts.py blind
+
+    # 全测
     .venv/bin/python scripts/test_alerts.py all
 """
 
@@ -55,6 +58,16 @@ async def _test_zero() -> bool:
     return ok
 
 
+async def _test_blind() -> bool:
+    from src.notify.alerts import notify_watchdog_blind
+
+    ok, err = await notify_watchdog_blind(
+        fail_count=3, error="【测试】这是格式测试，不是真的故障"
+    )
+    print(f"{'✅' if ok else '❌'} 看门狗失效卡片：{err or '已发出'}")
+    return ok
+
+
 async def main() -> int:
     which = (sys.argv[1] if len(sys.argv) > 1 else "all").lower()
     results = []
@@ -62,8 +75,10 @@ async def main() -> int:
         results.append(await _test_phone())
     if which in ("zero-leads", "zero", "all"):
         results.append(await _test_zero())
+    if which in ("blind", "watchdog", "all"):
+        results.append(await _test_blind())
     if not results:
-        print("用法：phone / zero-leads / all")
+        print("用法：phone / zero-leads / blind / all")
         return 2
     return 0 if all(results) else 1
 

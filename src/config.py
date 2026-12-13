@@ -254,6 +254,13 @@ class NotifyConfig(BaseModel):
     # 「今天有弹幕却 0 线索」告警的触发门槛：
     # 今天的聊天弹幕少于这个数就不查（弹幕太少时 0 线索是正常的）。
     alert_zero_leads_min_chats: int = 30
+    # 看门狗**自己**查不到数据时也要报警（默认开）。
+    #
+    # 为什么单独一个开关：看门狗是用来发现故障的，
+    # 它自己坏了却一声不吭 = 「专门发现故障的东西自己坏了也不吭声」，
+    # 跟 12-08 那次静默丢两天半是同一类错。
+    #（这个开关只有在 alert_zero_leads 开着的时候才有效 —— 看门狗关了就不存在「瞎不瞎」）
+    alert_watchdog_blind: bool = True
 
     # ---- 多维表格（线索表）----
     bitable_enabled: bool = False

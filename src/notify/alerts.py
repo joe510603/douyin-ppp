@@ -190,3 +190,57 @@ async def notify_no_leads_today(
     except Exception as e:
         log.error(f"零线索告警发送失败: {e}")
         return False, str(e)
+
+
+# ============================================================
+# 3. 看门狗自己瞎了
+# ============================================================
+
+async def notify_watchdog_blind(
+    fail_count: int,
+    error: str = "",
+    at_open_id: str = "",
+) -> tuple[bool, str]:
+    """看门狗连续查库失败 → 告警群红色卡片 + @
+
+    为什么要专门报这个：
+    看门狗是**用来发现故障的**。它自己要是坏了却一声不吭，
+    那就是「专门用来发现故障的东西，自己坏了也不吭声」——
+    跟 12-08 那次（异常被 except 吞掉、静默丢两天半）是同一类错，
+    而且更隐蔽：那时候至少还有 ERROR 日志，这回连日志都是「一切正常」。
+
+    所以：查库失败**不能**被当成「今天没弹幕」。
+    """
+    try:
+        notifier = _risk_notifier()
+        if notifier is None:
+            return False, "没配告警群 webhook"
+        if not at_open_id:
+            at_open_id = _at_open_id()
+        lines = [
+            f"「今天有弹幕却 0 线索」看门狗已经**连续 {fail_count} 次查不到数据**"
+            f"（约 {fail_count * 10} 分钟）。",
+            "",
+            "**这意味着现在的线索情况是看不见的** —— "
+            "如果采集链路正好也坏了，我不会告诉你。",
+        ]
+        if error:
+            lines.append("")
+            lines.append(f"最后一次报错：`{error[:200]}`")
+        lines.append("")
+        lines.append(
+            "我会去看数据库连接和日志，修好后会发绿色卡片告诉你恢复。\n"
+            "（这个告警本身是**独立**的：它坏了说明「查线索」这件事已经不可信了，"
+            "比「今天 0 线索」更严重）"
+        )
+        card = _card(
+            "red",
+            "🚨 看门狗自己瞎了：现在看不到线索情况",
+            lines,
+            at_open_id,
+            "看门狗查不到数据，请看一下",
+        )
+        return await notifier.send_card(card)
+    except Exception as e:
+        log.error(f"看门狗失效告警发送失败: {e}")
+        return False, str(e)

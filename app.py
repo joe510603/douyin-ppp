@@ -842,6 +842,11 @@ async def zero_lead_watchdog_loop():
         但一天最多报一次这个约束也一起重置了，重启后如果还坏着，
         再报一次是合理的（重启本来就把状态清了）
 
+    ⚠️ **看门狗自己瞎了也要报**（2026-12-13 加）：
+    查库失败**绝不能**当成「今天没弹幕」——那样看门狗永远不报警，
+    等于「专门发现故障的东西，自己坏了也不吭声」。
+    所以连续失败 3 次（约 30 分钟）就发红色卡片 + @。
+
     为什么不放 DB：这是个「当前状态」而不是「历史事实」，
     重启后重新判断比读旧记录更准。
     """
@@ -849,6 +854,8 @@ async def zero_lead_watchdog_loop():
 
     hits = 0
     last_alert_day = ""
+    blind_hits = 0            # 看门狗自己连续查库失败的次数
+    blind_alerted_day = ""    # 哪天已经报过「看门狗瞎了」
     while True:
         try:
             await asyncio.sleep(600)
@@ -857,7 +864,36 @@ async def zero_lead_watchdog_loop():
                 continue
             min_chats = int(getattr(cfg.notify, "alert_zero_leads_min_chats", 30) or 30)
 
-            chat_count, lead_count = await _count_today_chats_and_leads()
+            try:
+                chat_count, lead_count = await _count_today_chats_and_leads()
+            except Exception as e:
+                # 查不到 = 看门狗瞎了，**不是**「今天没弹幕」
+                blind_hits += 1
+                log.error(f"🚨 零线索看门狗查库失败（连续第 {blind_hits} 次）: {e}")
+                if (blind_hits >= 3
+                        and getattr(cfg.notify, "alert_watchdog_blind", True)):
+                    day = datetime.now().strftime("%Y-%m-%d")
+                    if day != blind_alerted_day:
+                        from src.notify.alerts import notify_watchdog_blind
+
+                        ok, err = await notify_watchdog_blind(
+                            fail_count=blind_hits, error=str(e)
+                        )
+                        if ok:
+                            log.error(
+                                f"🚨 已发飞书告警：看门狗自己查不到数据"
+                                f"（连续 {blind_hits} 次）"
+                            )
+                            blind_alerted_day = day
+                        else:
+                            log.error(f"🚨 看门狗失效告警发送失败: {err}")
+                continue
+
+            # 查成功了 → 看门狗重新看得见了
+            if blind_hits:
+                log.info("✅ 零线索看门狗恢复正常（之前查库失败）")
+                blind_hits = 0
+
             if chat_count >= min_chats and lead_count == 0:
                 hits += 1
                 day = datetime.now().strftime("%Y-%m-%d")
@@ -889,32 +925,32 @@ async def _count_today_chats_and_leads() -> tuple[int, int]:
 
     注意 collected_at 的格式有带 'T' 的也有带空格的，
     所以用 ``substr(replace(...))`` 统一成 'YYYY-MM-DD HH:MM:SS' 再比。
+
+    ⚠️ **查不到就抛异常，不返回 0**（2026-12-13 加）：
+    以前这里是 ``except: chats = 0`` —— 查库失败被当成「今天没弹幕」，
+    于是看门狗**永远不会报警**。
+    那就等于「专门用来发现故障的东西，自己坏了也不吭声」——
+    跟 12-08 那次（异常被 except 吞掉、静默丢两天半）是同一类错。
     """
     from src.storage.db_storage import get_db
 
     db = get_db()
     if not db or not getattr(db, "_db", None):
-        return 0, 0
+        raise RuntimeError("数据库还没初始化，看门狗查不了")
     today = datetime.now().strftime("%Y-%m-%d")
-    try:
-        cur = await db._db.execute(
-            "SELECT COUNT(*) FROM live_comments "
-            "WHERE substr(replace(collected_at,'T',' '),1,10) = ? "
-            "  AND message_type = 'WebcastChatMessage'",
-            [today],
-        )
-        row = await cur.fetchone()
-        chats = int(row[0]) if row else 0
-    except Exception:
-        chats = 0
-    try:
-        cur = await db._db.execute(
-            "SELECT COUNT(*) FROM leads WHERE substr(created_at,1,10) = ?", [today]
-        )
-        row = await cur.fetchone()
-        leads = int(row[0]) if row else 0
-    except Exception:
-        leads = 0
+    cur = await db._db.execute(
+        "SELECT COUNT(*) FROM live_comments "
+        "WHERE substr(replace(collected_at,'T',' '),1,10) = ? "
+        "  AND message_type = 'WebcastChatMessage'",
+        [today],
+    )
+    row = await cur.fetchone()
+    chats = int(row[0]) if row else 0
+    cur = await db._db.execute(
+        "SELECT COUNT(*) FROM leads WHERE substr(created_at,1,10) = ?", [today]
+    )
+    row = await cur.fetchone()
+    leads = int(row[0]) if row else 0
     return chats, leads
 
 

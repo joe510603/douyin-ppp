@@ -22,6 +22,7 @@ from src.notify.alerts import (
     extract_phone_number,
     notify_new_phone,
     notify_no_leads_today,
+    notify_watchdog_blind,
 )
 
 
@@ -133,7 +134,7 @@ def _建库(tmp_path):
     return db
 
 
-def test_号码以前出现过就不算新(tmp_path):
+def test_号码以前出现过就不算新(tmp_path, monkeypatch):
     """同一个人重复报电话、老线索后来补号码 → 不能再报一次（会刷屏）"""
     db = _建库(tmp_path)
     conn = sqlite3.connect(str(db))
@@ -142,6 +143,12 @@ def test_号码以前出现过就不算新(tmp_path):
     conn.close()
 
     calls = []
+
+    async def _fake_notify(**kw):
+        calls.append(kw)
+        return True, ""
+
+    monkeypatch.setattr("src.notify.alerts.notify_new_phone", _fake_notify)
 
     class _Conn:
         async def execute(self, sql, params):
@@ -239,3 +246,119 @@ def test_手机号从contact对象里取():
     assert c.phone == "13800138000"
     assert c.contact_type == "phone"
     assert "13800138000" in c.value
+
+
+# ============================================================
+# 3. 看门狗自己瞎了（查库连续失败）
+# ============================================================
+
+def test_看门狗失效卡片是红色并写明连续失败次数(fake_notifier):
+    asyncio.run(notify_watchdog_blind(fail_count=4, error="数据库还没初始化",
+                                       at_open_id="ou_xxx"))
+    card = fake_notifier.cards[0]
+    body = "\n".join(
+        e["text"]["content"] for e in card["elements"] if e.get("tag") == "div"
+    )
+    assert card["header"]["template"] == "red"
+    assert "4" in body
+    assert "ou_xxx" in body
+
+
+class _FakeSleep:
+    """假的 asyncio.sleep：数到第 N 次就抛 CancelledError，让看门狗循环退出"""
+
+    def __init__(self, max_calls: int):
+        self.n = 0
+        self.max_calls = max_calls
+
+    async def __call__(self, delay):
+        self.n += 1
+        if self.n >= self.max_calls:
+            raise asyncio.CancelledError()
+
+
+def _跑看门狗(monkeypatch, 轮数: int, 查询行为):
+    """跑若干轮看门狗；查询行为是一个 async 函数（返回 (chats, leads) 或抛异常）"""
+    import app
+
+    monkeypatch.setattr(app.asyncio, "sleep", _FakeSleep(轮数))
+    monkeypatch.setattr(app, "_count_today_chats_and_leads", 查询行为)
+
+    async def _跑():
+        with pytest.raises(asyncio.CancelledError):
+            await app.zero_lead_watchdog_loop()
+
+    asyncio.run(_跑())
+
+
+def test_看门狗查库失败一次不报警(monkeypatch):
+    """一次失败可能是抖动，连续 3 次才报"""
+    sent = []
+
+    async def _fake_blind(**kw):
+        sent.append(kw)
+        return True, ""
+
+    monkeypatch.setattr("src.notify.alerts.notify_watchdog_blind", _fake_blind)
+
+    async def _boom():
+        raise RuntimeError("数据库还没初始化，看门狗查不了")
+
+    _跑看门狗(monkeypatch, 轮数=2, 查询行为=_boom)   # 1 次失败后退出
+    assert not sent
+
+
+def test_看门狗查库连续失败三次会发失效告警(monkeypatch):
+    """看门狗自己坏了也得喊人 —— 否则「发现故障的东西」自己也故障了没人知道"""
+    sent = []
+
+    async def _fake_blind(**kw):
+        sent.append(kw)
+        return True, ""
+
+    monkeypatch.setattr("src.notify.alerts.notify_watchdog_blind", _fake_blind)
+
+    async def _boom():
+        raise RuntimeError("数据库还没初始化，看门狗查不了")
+
+    _跑看门狗(monkeypatch, 轮数=4, 查询行为=_boom)   # 3 次失败后退出
+    assert len(sent) == 1
+    assert sent[0]["fail_count"] == 3
+
+
+def test_看门狗恢复正常后失败计数清零(monkeypatch):
+    """查通了 → 计数归零 → 后面再失败几次不会又报一遍（不刷屏）"""
+    sent = []
+
+    async def _fake_blind(**kw):
+        sent.append(kw)
+        return True, ""
+
+    monkeypatch.setattr("src.notify.alerts.notify_watchdog_blind", _fake_blind)
+
+    行为 = ["fail", "fail", "fail", "ok", "fail", "fail"]
+
+    async def _查询():
+        r = 行为.pop(0)
+        if r == "fail":
+            raise RuntimeError("查不到")
+        return 100, 5      # 正常：弹幕有、线索也有 → 不命中零线索
+
+    _跑看门狗(monkeypatch, 轮数=len(行为) + 1, 查询行为=_查询)
+    # 只在连续 3 次失败时报过一次；恢复后 2 次失败不够再报
+    assert len(sent) == 1
+
+
+def test_查不到数据绝不能当成零条弹幕(monkeypatch):
+    """旧版把「查库失败」当成「今天没弹幕」→ 看门狗永远不会报警。
+    现在必须抛出来，由上层计数并告警。"""
+    import app
+
+    # 数据库没初始化 → 真实的 _count_today_chats_and_leads 必须抛异常
+    monkeypatch.setattr("src.storage.db_storage.get_db", lambda: None)
+
+    async def _跑():
+        with pytest.raises(RuntimeError):
+            await app._count_today_chats_and_leads()
+
+    asyncio.run(_跑())
