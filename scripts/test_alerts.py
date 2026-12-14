@@ -21,6 +21,12 @@
     # 测「看门狗自己瞎了」卡片
     .venv/bin/python scripts/test_alerts.py blind
 
+    # 测「数据库写不进去了」卡片
+    .venv/bin/python scripts/test_alerts.py db-locked
+
+    # 测「弹幕在收但没进库」卡片
+    .venv/bin/python scripts/test_alerts.py ingest
+
     # 全测
     .venv/bin/python scripts/test_alerts.py all
 """
@@ -68,6 +74,26 @@ async def _test_blind() -> bool:
     return ok
 
 
+async def _test_db_locked() -> bool:
+    from src.notify.alerts import notify_db_locked
+
+    ok, err = await notify_db_locked(
+        fail_count=8, error="【测试】database is locked，不是真的故障"
+    )
+    print(f"{'✅' if ok else '❌'} 数据库写不进去卡片：{err or '已发出'}")
+    return ok
+
+
+async def _test_ingest() -> bool:
+    from src.notify.alerts import notify_ingest_stalled
+
+    ok, err = await notify_ingest_stalled(
+        received=37, minutes=10
+    )
+    print(f"{'✅' if ok else '❌'} 入库停滞卡片：{err or '已发出'}")
+    return ok
+
+
 async def main() -> int:
     which = (sys.argv[1] if len(sys.argv) > 1 else "all").lower()
     results = []
@@ -77,8 +103,12 @@ async def main() -> int:
         results.append(await _test_zero())
     if which in ("blind", "watchdog", "all"):
         results.append(await _test_blind())
+    if which in ("db-locked", "dblocked", "locked", "all"):
+        results.append(await _test_db_locked())
+    if which in ("ingest", "stall", "all"):
+        results.append(await _test_ingest())
     if not results:
-        print("用法：phone / zero-leads / blind / all")
+        print("用法：phone / zero-leads / blind / db-locked / ingest / all")
         return 2
     return 0 if all(results) else 1
 
