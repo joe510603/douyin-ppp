@@ -261,6 +261,15 @@ class NotifyConfig(BaseModel):
     # 跟 12-08 那次静默丢两天半是同一类错。
     #（这个开关只有在 alert_zero_leads 开着的时候才有效 —— 看门狗关了就不存在「瞎不瞎」）
     alert_watchdog_blind: bool = True
+    # 「弹幕在收，但一条都没进库」也要报警（默认开）。
+    #
+    # 为什么必须单独一个：零线索告警的判据是「今天弹幕 ≥30 条 且 线索=0」，
+    # **一条弹幕都没进来时它永远不会报** ——
+    # 恰恰「完全没数据」是最严重的情况，却被判据挡在门外
+    # （2026-12-14 写库坏了 6 小时就是这么悄无声息过去的）。
+    alert_ingest_stalled: bool = True
+    # 「数据库写不进去了」告警（默认开）。
+    alert_db_locked: bool = True
 
     # ---- 多维表格（线索表）----
     bitable_enabled: bool = False

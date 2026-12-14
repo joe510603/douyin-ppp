@@ -244,3 +244,110 @@ async def notify_watchdog_blind(
     except Exception as e:
         log.error(f"看门狗失效告警发送失败: {e}")
         return False, str(e)
+
+
+# ============================================================
+# 4. 写库被锁（数据进不去）
+# ============================================================
+
+async def notify_db_locked(
+    fail_count: int,
+    error: str = "",
+    at_open_id: str = "",
+) -> tuple[bool, str]:
+    """连续写库失败（database is locked）→ 告警群红色卡片 + @
+
+    2026-12-14 实测的故障：写库连续 6 小时失败，
+    **弹幕一条都进不了库**，但服务活着、网页正常、弹幕还在收
+    —— 外面完全看不出异常，只有「今天一条线索都没有」能发现。
+
+    所以这类故障必须自己喊出来。
+    """
+    try:
+        notifier = _risk_notifier()
+        if notifier is None:
+            return False, "没配告警群 webhook"
+        if not at_open_id:
+            at_open_id = _at_open_id()
+        lines = [
+            f"**数据库写不进去了**：连续 {fail_count} 次刷写失败"
+            f"（大约 {fail_count * 5} 分钟）。",
+            "",
+            "**这段时间收到的弹幕一条都存不下来** —— "
+            "线索表是空的，但直播间的弹幕其实一直在进。",
+            "",
+            "⚠️ 这种故障是**无声的**：服务进程活着、网页能打开、"
+            "弹幕还在收，只有查库才知道数据根本没落盘。",
+        ]
+        if error:
+            lines.append("")
+            lines.append(f"最后一次报错：`{error[:200]}`")
+        lines.append("")
+        lines.append(
+            "我已经自动重建了数据库连接并重试。\n"
+            "如果还在报，我会继续重试并告诉你；这段时间的弹幕会补写进来。"
+        )
+        card = _card(
+            "red",
+            "🚨 数据库写不进去了：弹幕收得到，存不下来",
+            lines,
+            at_open_id,
+            "数据正在丢，请看一下",
+        )
+        return await notifier.send_card(card)
+    except Exception as e:
+        log.error(f"写库失败告警发送失败: {e}")
+        return False, str(e)
+
+
+# ============================================================
+# 5. 弹幕在收，但一条都没进库
+# ============================================================
+
+async def notify_ingest_stalled(
+    received: int,
+    minutes: int = 10,
+    at_open_id: str = "",
+) -> tuple[bool, str]:
+    """「弹幕在收，但一条都没进库」→ 告警群红色卡片 + @
+
+    为什么单独报这个（2026-12-14 实测）
+    ----------------------------------
+    之前那个「今天有弹幕却 0 线索」告警的判据是
+    「今天聊天弹幕 ≥ 30 条 且 线索 = 0」
+    —— **一条弹幕都没进来时它永远不会报警**，
+    恰恰「完全没数据」是最严重的情况，却被判据挡在门外。
+
+    这个新判据精确得多：
+      · 采集器还活着，而且**确实收到了聊天消息**
+      · 但同一段时间**入库 0 条**
+    → 卡在「收到 → 入库」这一段（写库失败 / 判定链路挂了）。
+    """
+    try:
+        notifier = _risk_notifier()
+        if notifier is None:
+            return False, "没配告警群 webhook"
+        if not at_open_id:
+            at_open_id = _at_open_id()
+        lines = [
+            f"最近 **{minutes} 分钟**收到了 **{received}** 条聊天消息，"
+            f"但**一条都没进库**。",
+            "",
+            "也就是说：**直播间的弹幕一直在进，但系统一条都没存下来**。",
+            "",
+            "⚠️ 这跟「没人问车」是两回事 —— 是**入库这一段坏了**。",
+            "在这段时间里看到的「今天 0 线索」，不是真的没人问，是数据没落盘。",
+            "",
+            "我会去看日志（写库失败 / 判定链路异常），修好后会告诉你。",
+        ]
+        card = _card(
+            "red",
+            "🚨 弹幕在收，但一条都没进库",
+            lines,
+            at_open_id,
+            "数据正在丢，请看一下",
+        )
+        return await notifier.send_card(card)
+    except Exception as e:
+        log.error(f"入库停滞告警发送失败: {e}")
+        return False, str(e)

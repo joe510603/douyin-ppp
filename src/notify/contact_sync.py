@@ -36,6 +36,7 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from ..utils.logger import get_logger
+from ..storage.db_storage import close_cursor
 
 log = get_logger("contact-sync")
 
@@ -54,6 +55,7 @@ async def _fetch_local_contacts(db) -> list[dict]:
     )
     cur = await db._db.execute(sql)
     rows = await cur.fetchall()
+    await close_cursor(cur)
     out = []
     for r in rows:
         try:

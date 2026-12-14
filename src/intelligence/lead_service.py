@@ -25,6 +25,7 @@ from ..utils.logger import get_logger
 from .contact_extractor import extract_contacts
 from .intent_analyzer import _build_self_names
 from .rule_scorer import RuleScorer, ScoreResult
+from ..storage.db_storage import close_cursor
 
 log = get_logger("lead_service")
 
@@ -339,6 +340,7 @@ class LeadService:
                 [f"%{phone}%", lead.id or -1],
             )
             row = await cur.fetchone()
+            await close_cursor(cur)
             existed = int(row[0]) if row else 0
         except Exception as e:
             log.warning(f"查号码是否已出现过失败: {e}")
@@ -679,6 +681,7 @@ async def pull_bitable_status(db=None, config=None) -> dict:
         "outreach_at, bitable_record_id FROM leads WHERE display_id != ''"
     )
     rows = await cursor.fetchall()
+    await close_cursor(cursor)
 
     from ..notify.bitable import STATUS_LABELS, OUTREACH_LABELS
 

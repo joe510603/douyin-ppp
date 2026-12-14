@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import aiosqlite
+import asyncio
 import json
 from datetime import datetime
 from pathlib import Path
@@ -20,6 +21,31 @@ from src.utils.logger import get_logger
 
 
 log = get_logger("db_storage")
+
+
+async def close_cursor(cur) -> None:
+    """关掉查询游标（关不掉的直接忽略）
+
+    ⚠ **为什么每个查询都要关游标**（2026-12-14 实测的重大故障）：
+    游标不关 → 那条 SELECT 语句一直「活」着 → 连接一直占着一个**读事务**。
+    WAL 模式下别的连接一写，本连接的快照就过期了
+    （SQLITE_BUSY_SNAPSHOT，SQLite 报出来就是 "database is locked"），
+    于是**这个连接从此再也写不进去**，而别的连接照常能写
+    （所以看起来「锁是假的」，外部进程读写都正常）。
+
+    实测后果：12-14 11:27 起连续 6 小时刷写全报 "database is locked"，
+    弹幕一条都进不了库，服务活着、网页正常、弹幕还在收 ——
+    **外面完全看不出任何异常**。
+
+    测试替身（假游标）可能没有 close → 忽略，别让关游标把逻辑搞挂。
+    """
+    close = getattr(cur, "close", None)
+    if close is None:
+        return
+    try:
+        await close()
+    except Exception:
+        pass
 
 
 def _intent_rank(level: str) -> int:
@@ -452,6 +478,7 @@ class DBStorage:
                 " AND monitor_name != ''"
             )
             rows = await cursor.fetchall()
+            await close_cursor(cursor)
             for row in rows:
                 name = normalize_store(row["monitor_name"] or "")
                 if name:
@@ -545,6 +572,7 @@ class DBStorage:
             [lead.lead_key],
         )
         row = await existing.fetchone()
+        await close_cursor(existing)
 
         # 门店归一化：配置里同一个门店有多种写法，统一成短名
         store = ""
@@ -716,7 +744,9 @@ class DBStorage:
         where = " AND ".join(conditions) if conditions else "1=1"
 
         count_row = await self._db.execute(f"SELECT COUNT(*) FROM leads WHERE {where}", params)
-        total = (await count_row.fetchone())[0]
+        _row = await count_row.fetchone()
+        await close_cursor(count_row)
+        total = _row[0]
 
         cursor = await self._db.execute(
             f"""SELECT * FROM leads WHERE {where}
@@ -724,12 +754,14 @@ class DBStorage:
             params + [limit, offset],
         )
         rows = await cursor.fetchall()
+        await close_cursor(cursor)
         return [dict(r) for r in rows], total
 
     async def get_lead(self, lead_id: int) -> Optional[dict]:
         """按主键取单条线索"""
         cursor = await self._db.execute("SELECT * FROM leads WHERE id = ?", [lead_id])
         row = await cursor.fetchone()
+        await close_cursor(cursor)
         return dict(row) if row else None
 
     async def get_leads_by_ids(self, lead_ids: list[int]) -> list[dict]:
@@ -739,6 +771,7 @@ class DBStorage:
         placeholders = ",".join("?" for _ in lead_ids)
         cursor = await self._db.execute(f"SELECT * FROM leads WHERE id IN ({placeholders})", lead_ids)
         rows = await cursor.fetchall()
+        await close_cursor(cursor)
         return [dict(r) for r in rows]
 
     async def get_leads_by_keys(self, lead_keys: list[str]) -> list[dict]:
@@ -760,6 +793,7 @@ class DBStorage:
                 f"SELECT * FROM leads WHERE lead_key IN ({placeholders})", chunk
             )
             rows = await cursor.fetchall()
+            await close_cursor(cursor)
             out.extend(dict(r) for r in rows)
         return out
 
@@ -808,7 +842,9 @@ class DBStorage:
             )
         else:
             cursor = await self._db.execute("SELECT COUNT(*) FROM leads")
-        return (await cursor.fetchone())[0]
+            _row = await cursor.fetchone()
+            await close_cursor(cursor)
+            return _row[0]
 
     async def delete_leads(self, lead_ids: list[int]) -> int:
         """删除线索"""
@@ -855,12 +891,15 @@ class DBStorage:
     async def query_outreach_records(self, limit: int = 50, offset: int = 0) -> tuple[list[dict], int]:
         """查询触达记录"""
         count_row = await self._db.execute("SELECT COUNT(*) FROM outreach_records")
-        total = (await count_row.fetchone())[0]
+        _row = await count_row.fetchone()
+        await close_cursor(count_row)
+        total = _row[0]
         cursor = await self._db.execute(
             "SELECT * FROM outreach_records ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?",
             [limit, offset],
         )
         rows = await cursor.fetchall()
+        await close_cursor(cursor)
         return [dict(r) for r in rows], total
 
     async def count_outreach_today(self) -> int:
@@ -869,7 +908,9 @@ class DBStorage:
             "SELECT COUNT(*) FROM outreach_records WHERE date(created_at) = date('now', 'localtime') "
             "AND status IN ('searching', 'found', 'commented')"
         )
-        return (await cursor.fetchone())[0]
+        _row = await cursor.fetchone()
+        await close_cursor(cursor)
+        return _row[0]
 
     async def get_existing_lead_keys(self, keys: list[str]) -> set[str]:
         """查询哪些 lead_key 已经存在（用于跳过已分析用户）"""
@@ -884,6 +925,7 @@ class DBStorage:
                 f"SELECT lead_key FROM leads WHERE lead_key IN ({placeholders})", chunk
             )
             rows = await cursor.fetchall()
+            await close_cursor(cursor)
             found.update(r["lead_key"] for r in rows)
         return found
 
@@ -938,6 +980,7 @@ class DBStorage:
             [message_type, since.isoformat(), min_messages, limit_users],
         )
         rows = await cursor.fetchall()
+        await close_cursor(cursor)
 
         results = []
         for r in rows:
@@ -971,6 +1014,7 @@ class DBStorage:
             [lead_key, limit],
         )
         rows = await cursor.fetchall()
+        await close_cursor(cursor)
         return [r["content"] for r in rows]
 
     async def close(self):
@@ -978,6 +1022,52 @@ class DBStorage:
         if self._db:
             await self._db.close()
             self._db = None
+
+    async def reopen_connection(self) -> bool:
+        """重建数据库连接（治「database is locked」）
+
+        为什么需要这个（2026-12-14 实测的重大故障）
+        ------------------------------------------
+        从 11:27 起连续 6 小时刷写全报 "database is locked"，
+        弹幕**一条都进不了库**；而服务活着、网页正常、弹幕还在收
+        —— 外面完全看不出异常，只有「今天一条线索都没有」能发现。
+
+        根因是 WAL 下的**读快照过期**（SQLITE_BUSY_SNAPSHOT）：
+        连接上有个没释放的读事务，别的连接一写，
+        本连接的快照就过期了 → 此后这个连接**再也写不进去**，
+        而别的连接照常能写（所以看起来「锁是假的」，
+        外部进程读写都正常）。
+
+        重建连接 = 把过期快照和挂着的语句一起丢掉 → 立刻恢复。
+        缓冲区里的数据不受影响（buffer 在对象上，不在连接上），
+        下一次 flush 会原样补写进去。
+
+        ⚠ 只在「连续多次写库失败」时调用，别当日常操作。
+        """
+        old = self._db
+        self._db = None
+        try:
+            if old is not None:
+                try:
+                    await asyncio.wait_for(old.close(), timeout=10)
+                except Exception:
+                    pass
+            self._db = await aiosqlite.connect(str(self.db_path))
+            self._db.row_factory = aiosqlite.Row
+            await self._db.execute("PRAGMA journal_mode=WAL")
+            await self._db.execute("PRAGMA foreign_keys=ON")
+            # 写锁最多等 5 秒再报 "database is locked"，避免无限期挂起
+            await self._db.execute("PRAGMA busy_timeout=5000")
+            return True
+        except Exception as e:
+            log.error(f"重建数据库连接失败: {e}")
+            if self._db is not None:
+                try:
+                    await self._db.close()
+                except Exception:
+                    pass
+                self._db = None
+            return False
     
     async def insert_comment(self, comment: LiveComment) -> int:
         """插入一条评论"""
@@ -1128,7 +1218,9 @@ class DBStorage:
         count_row = await self._db.execute(
             f"SELECT COUNT(*) FROM live_comments WHERE {where_clause}", params
         )
-        total = (await count_row.fetchone())[0]
+        _row = await count_row.fetchone()
+        await close_cursor(count_row)
+        total = _row[0]
         
         # 分页查询
         query = f"""
@@ -1140,6 +1232,7 @@ class DBStorage:
         params.extend([limit, offset])
         cursor = await self._db.execute(query, params)
         rows = await cursor.fetchall()
+        await close_cursor(cursor)
         result = [dict(row) for row in rows]
         
         return result, total
@@ -1311,7 +1404,9 @@ class DBStorage:
         count_row = await self._db.execute(
             f"SELECT COUNT(*) FROM video_comments WHERE {where_clause}", params
         )
-        total = (await count_row.fetchone())[0]
+        _row = await count_row.fetchone()
+        await close_cursor(count_row)
+        total = _row[0]
         
         query = f"""
             SELECT * FROM video_comments
@@ -1322,6 +1417,7 @@ class DBStorage:
         params.extend([limit, offset])
         cursor = await self._db.execute(query, params)
         rows = await cursor.fetchall()
+        await close_cursor(cursor)
         result = [dict(row) for row in rows]
         
         return result, total
@@ -1362,6 +1458,7 @@ class DBStorage:
             params + [limit],
         )
         rows = await cursor.fetchall()
+        await close_cursor(cursor)
         return [row["content"] for row in rows]
     
     async def get_live_comment_texts(
@@ -1396,6 +1493,7 @@ class DBStorage:
             params + [limit],
         )
         rows = await cursor.fetchall()
+        await close_cursor(cursor)
         return [row["content"] for row in rows]
     
     async def delete_video_comments(
@@ -1480,6 +1578,7 @@ class DBStorage:
         """获取单个抓取任务"""
         cursor = await self._db.execute("SELECT * FROM scrape_tasks WHERE id = ?", (task_id,))
         row = await cursor.fetchone()
+        await close_cursor(cursor)
         return dict(row) if row else None
     
     async def query_scrape_tasks(
@@ -1505,13 +1604,16 @@ class DBStorage:
         count_row = await self._db.execute(
             f"SELECT COUNT(*) FROM scrape_tasks WHERE {where_clause}", params
         )
-        total = (await count_row.fetchone())[0]
+        _row = await count_row.fetchone()
+        await close_cursor(count_row)
+        total = _row[0]
         
         cursor = await self._db.execute(
             f"SELECT * FROM scrape_tasks WHERE {where_clause} ORDER BY created_at DESC LIMIT ? OFFSET ?",
             params + [limit, offset],
         )
         rows = await cursor.fetchall()
+        await close_cursor(cursor)
         result = [dict(row) for row in rows]
         
         return result, total
@@ -1545,5 +1647,5 @@ async def close_database():
     """关闭全局数据库"""
     global _db_instance
     if _db_instance:
-        await _db_instance.close()
+        await close_cursor(_db_instance)
         _db_instance = None

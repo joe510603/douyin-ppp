@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import signal
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 # 确保项目根目录在 sys.path 中
@@ -41,6 +41,7 @@ from src.web.layout import create_app_header
 from src.web.service_page import create_service_page
 from src.task import TaskManager, get_task_manager, close_task_manager
 from src.utils.signer_manager import ensure_signer_running
+from src.storage.db_storage import close_cursor
 
 log = get_logger("app")
 
@@ -86,6 +87,8 @@ class AppState:
         self._outreach_auto_task: asyncio.Task | None = None
         # 「今天有弹幕却 0 线索」看门狗（2026-12-13 加）
         self._zero_lead_watchdog_task: asyncio.Task | None = None
+        # 「弹幕在收但没入库」看门狗（2026-12-14 加）
+        self._ingest_stall_task: asyncio.Task | None = None
         # 联系方式对账（本地有电话 → 飞书「联系方式」列空着就补上）
         self._contact_sync_task: asyncio.Task | None = None
 
@@ -312,20 +315,162 @@ async def detection_loop():
 
 
 async def flush_loop():
-    """数据库缓冲区刷写循环"""
+    """数据库缓冲区刷写循环
+
+    ⚠️ 写库失败必须**自己喊出来**（2026-12-14 实测）：
+    那天从 11:27 起连续 6 小时刷写全报 "database is locked"，
+    弹幕一条都进不了库 —— 而服务活着、网页正常、弹幕还在收，
+    外面完全看不出异常。
+
+    所以这里：连续失败 3 次 → **重建连接自愈** + 飞书红卡告警。
+    """
     config = get_config()
+    lock_fail = 0          # 连续写库失败次数
+    lock_alerted_day = ""  # 哪天已经报过（防刷屏）
     while True:
         try:
             if state.db:
                 count = await state.db.flush_buffer()
                 if count > 0:
                     log.debug(f"刷写 {count} 条数据到数据库")
+                if lock_fail:
+                    log.info(f"✅ 刷写恢复正常（之前连续失败 {lock_fail} 次）")
+                    lock_fail = 0
             await asyncio.sleep(config.storage.flush_interval)
         except asyncio.CancelledError:
             break
         except Exception as e:
-            log.error(f"刷写循环异常: {e}")
+            if "locked" in str(e).lower() or "busy" in str(e).lower():
+                lock_fail += 1
+                log.error(f"🚨 刷写失败：数据库被锁（连续第 {lock_fail} 次）: {e}")
+                if lock_fail >= 3:
+                    # 自愈：重建连接（把过期快照和挂着的语句一起丢掉）
+                    ok = False
+                    try:
+                        ok = await state.db.reopen_connection()
+                    except Exception as e2:
+                        log.error(f"重建数据库连接异常: {e2}")
+                    if ok:
+                        log.warning("🔧 已重建数据库连接（写库应该恢复了）")
+                        lock_fail = 0
+                    # 告警：一天最多一次
+                    day = datetime.now().strftime("%Y-%m-%d")
+                    if (day != lock_alerted_day
+                            and getattr(get_config().notify, "alert_db_locked", True)):
+                        try:
+                            from src.notify.alerts import notify_db_locked
+
+                            sent, err = await notify_db_locked(
+                                fail_count=max(3, lock_fail), error=str(e)
+                            )
+                            if sent:
+                                lock_alerted_day = day
+                                log.error("🚨 已发飞书告警：数据库写不进去了")
+                            else:
+                                log.error(f"🚨 写库失败告警没发出去: {err}")
+                        except Exception as e3:
+                            log.error(f"写库失败告警异常: {e3}")
+            else:
+                log.error(f"刷写循环异常: {e}")
             await asyncio.sleep(5)
+
+
+async def ingest_stall_watchdog_loop():
+    """「弹幕在收，但一条都没进库」→ 飞书告警
+
+    为什么需要这个（2026-12-14 实测）
+    --------------------------------
+    那天写库坏了 6 小时，弹幕一直在收、一条都没进库。
+    但之前那个「今天有弹幕却 0 线索」告警要求「今天聊天弹幕 ≥ 30 条」
+    → **一条弹幕都没进来时它永远不报**。
+    恰恰「完全没数据」是最严重的情况，却被判据挡在门外。
+
+    新判据（精确，不会误报）：
+      · 采集器还活着，而且最近这段时间**确实收到了聊天消息**
+      · 但同一段时间**入库 0 条**
+    → 卡在「收到 → 入库」这一段。
+
+    「没开播」不会命中（收不到消息 → 第一条就不满足）。
+    """
+    from src.config import get_config
+
+    await asyncio.sleep(180)          # 启动后先缓一会儿
+    hits = 0
+    last_alert_day = ""
+    last_total = -1
+    last_max_id = 0
+    while True:
+        try:
+            cfg = get_config()
+            if not getattr(cfg.notify, "alert_ingest_stalled", True):
+                await asyncio.sleep(600)
+                continue
+
+            # 采集器累计收到的聊天消息数
+            total = 0
+            for c in list(state.collectors.values()):
+                try:
+                    total += int(c._stats.get("chat_count", 0) or 0)
+                except Exception:
+                    continue
+            if last_total < 0:
+                last_total = total
+            received = max(0, total - last_total)
+            last_total = total
+
+            # 这次检查期间**真正新写进库**的聊天弹幕行数
+            #
+            # ⚠ 用自增 id 判，不用 collected_at：
+            # 积压数据补写时 collected_at 是当初采集的时间（旧的），
+            # 按时间戳算会误判成「没入库」。
+            inserted = 0
+            try:
+                cur = await state.db._db.execute(
+                    "SELECT MAX(id) FROM live_comments")
+                row = await cur.fetchone()
+                await close_cursor(cur)
+                max_id = int(row[0]) if row and row[0] is not None else 0
+                if last_max_id == 0:
+                    last_max_id = max_id
+                elif max_id > last_max_id:
+                    cur = await state.db._db.execute(
+                        "SELECT COUNT(*) FROM live_comments "
+                        "WHERE id > ? AND message_type = 'WebcastChatMessage'",
+                        [last_max_id],
+                    )
+                    row = await cur.fetchone()
+                    await close_cursor(cur)
+                    inserted = int(row[0]) if row else 0
+                    last_max_id = max_id
+            except Exception as e:
+                log.warning(f"入库停滞看门狗查库失败: {e}")
+
+            if received > 0 and inserted == 0:
+                hits += 1
+                day = datetime.now().strftime("%Y-%m-%d")
+                log.warning(
+                    f"⚠️ 入库停滞看门狗命中第 {hits} 次："
+                    f"10 分钟内收到 {received} 条聊天消息，入库 0 条"
+                )
+                if hits >= 2 and day != last_alert_day:
+                    from src.notify.alerts import notify_ingest_stalled
+
+                    ok, err = await notify_ingest_stalled(received, 10)
+                    if ok:
+                        log.error(f"🚨 已发飞书告警：弹幕在收但一条都没进库")
+                        last_alert_day = day
+                    else:
+                        log.error(f"🚨 入库停滞告警发送失败: {err}")
+            else:
+                if hits:
+                    log.info("✅ 入库停滞看门狗恢复正常")
+                hits = 0
+            await asyncio.sleep(600)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.warning(f"入库停滞看门狗异常: {e}")
+            await asyncio.sleep(600)
 
 
 async def contact_sync_loop():
@@ -997,11 +1142,13 @@ async def _count_today_chats_and_leads() -> tuple[int, int]:
         [today],
     )
     row = await cur.fetchone()
+    await close_cursor(cur)
     chats = int(row[0]) if row else 0
     cur = await db._db.execute(
         "SELECT COUNT(*) FROM leads WHERE substr(created_at,1,10) = ?", [today]
     )
     row = await cur.fetchone()
+    await close_cursor(cur)
     leads = int(row[0]) if row else 0
     return chats, leads
 
@@ -1031,6 +1178,18 @@ async def on_startup():
         zero_lead_watchdog_loop(), name="zero-lead-watchdog"
     )
     log.info("零线索看门狗已启动（每 10 分钟查一次）")
+
+    # 「弹幕在收，但一条都没进库」看门狗（2026-12-14 加）
+    #
+    # 为什么必须单独一个：
+    # 零线索看门狗的判据是「今天聊天弹幕 ≥30 且 线索=0」，
+    # **一条弹幕都没进来时它永远不会报** ——
+    # 恰恰「完全没数据」是最严重的情况，却被判据挡在门外。
+    # 12-14 那 6 小时的故障就是这么悄无声息地过去的。
+    state._ingest_stall_task = loop.create_task(
+        ingest_stall_watchdog_loop(), name="ingest-stall-watchdog"
+    )
+    log.info("入库停滞看门狗已启动（每 10 分钟查一次）")
 
     # 回拉飞书表里销售改过的状态（双向字段的另一条腿）
     if get_config().notify.bitable_enabled:
@@ -1408,6 +1567,14 @@ async def on_shutdown():
         state._zero_lead_watchdog_task.cancel()
         try:
             await state._zero_lead_watchdog_task
+        except asyncio.CancelledError:
+            pass
+
+    # 入库停滞看门狗
+    if state._ingest_stall_task and not state._ingest_stall_task.done():
+        state._ingest_stall_task.cancel()
+        try:
+            await state._ingest_stall_task
         except asyncio.CancelledError:
             pass
 
