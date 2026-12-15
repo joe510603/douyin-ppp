@@ -918,9 +918,47 @@ async def _notify_room_mismatch(monitor_name: str, reason: str) -> None:
         log.error(f"房间主题不符飞书告警失败: {e}")
 
 
+def _judge_blind(rendered: int, degraded: int, verify: int) -> tuple[bool, str]:
+    """判断这一轮检测算不算「盲」（返回：是否盲 + 盲的类型）
+
+    ⚠⚠ **半瞎也算故障**（2026-12-15 修）：
+    旧逻辑是「只要有 1 个账号看得见就当没事」
+    （``if rendered > 0: return``）。后果很具体：
+
+      · 其余降级账号的门店**根本不会启动采集** → 那些弹幕全丢
+      · 而且**一声不吭**：日志上照样有「检测到直播」，看着一切正常
+      · 更糟：提前 return 让底下的**自愈（重建 profile 副本）也不跑**
+        → 降级一直不解除
+
+    12-15 实测：17 个监控账号里 16 个降级，就因为有 1 个看得见，
+    整个自检链路一声不吭，弹幕停了一整天。
+
+    类型：
+      · ``partial``  —— 半瞎：还有账号看得见，但 ≥2 个账号降级/验证
+      · ``verify``   —— 全盲 + 撞了验证码中间页（要人工过）
+      · ``degraded`` —— 全盲 + 被限流降级（能自己修）
+      · ``unknown``  —— 全盲 + 看不出来源
+    """
+    invisible = degraded + verify
+    if rendered > 0:
+        # 阈值 2：1 个可能是偶发抖动（限流按 profile 目录记），
+        # ≥2 个就是稳定故障 → 那些门店的弹幕正在丢
+        if invisible >= 2:
+            return True, "partial"
+        return False, ""
+    if verify and not degraded:
+        return True, "verify"
+    if degraded and not verify:
+        return True, "degraded"
+    if verify:
+        return True, "verify"          # 验证优先（验证更致命）
+    return True, "unknown"
+
+
 async def _notify_blind(recovered: bool, rendered: int = 0, total: int = 0,
                         verify_page: bool = False, no_room: int = 0,
-                        degraded: bool = False) -> None:
+                        degraded: bool = False, partial: bool = False,
+                        invisible: int = 0) -> None:
     """检测器自检结果 → 飞书群机器人。
 
     盲了 = 红卡片 + @你（手机强提醒）；恢复了 = 绿卡片（不 @）。
@@ -962,7 +1000,26 @@ async def _notify_blind(recovered: bool, rendered: int = 0, total: int = 0,
                 at_open_id=at,
             )
         else:
-            if verify_page:
+            if partial:
+                title = "🚨 一半门店看不见：这些直播间的弹幕收不到"
+                reason = (
+                    f"连续 2 轮检测，**{total}** 个门店账号里有 **{invisible}** 个看不见"
+                    f"（主页被降级成「用户不存在」壳页），只有 {rendered} 个还看得见。\n\n"
+                    f"看不见 = 检测不到在播 → **采集器不会启动** → "
+                    f"这些门店开播时**弹幕一条都收不到**，也不会有线索。\n\n"
+                    f"⚠️ **半瞎比全瞎更难发现**：日志上照样有「检测到直播」，"
+                    f"看起来一切正常，丢的却是**一部分门店**的整场直播。"
+                )
+                steps = (
+                    "1. 这个通常是**被限流降级**了（主页变成「用户不存在」壳页）\n"
+                    "2. 程序会**自动重建检测用的浏览器副本**来解除"
+                    "（限流是按 profile 目录记的，重建就有效）\n"
+                    "3. 如果重建还不行，可能撞上了**人工验证页** —— "
+                    "网页「抖音触达」→ 橙色提示条 →「打开浏览器窗口」看一眼\n"
+                    "4. 恢复后程序会发绿色卡片告诉你"
+                )
+                note = "—— 这些门店的弹幕正在丢，我会先自己修，修不好再叫你"
+            elif verify_page:
                 title = "🚨 抖音弹了验证页：弹幕采集已经停摆"
                 reason = (
                     f"连续 2 轮检测，**{total}** 个门店账号一个都看不见，"
@@ -1334,7 +1391,14 @@ async def on_startup():
                         log.info(f"[检测自检] 接口路径恢复了（{api_ok}/{total}）")
                         api_dead_rounds = 0
 
-                if rendered > 0:
+                # 「看不见」的账号 = 降级页 + 验证页。
+                # 这两种都**明确不是「没开播」**（代码里明确写了
+                # 「不作为『没开播』依据」），所以这些门店的直播间
+                # 检测不到在播 → 采集器不会启动 → 那些弹幕全丢。
+                is_blind, blind_kind = _judge_blind(rendered, degraded_hits, verify_hits)
+                invisible = degraded_hits + verify_hits
+
+                if not is_blind:
                     if blind_rounds:
                         log.info(f"[检测自检] 恢复正常：{rendered}/{total} 个账号可见")
                         blind_rounds = 0
@@ -1344,22 +1408,17 @@ async def on_startup():
                     return
 
                 blind_rounds += 1
-                # 两种「看不见」必须分开处理：
-                #   · **降级**（正文含「用户不存在」）→ 我们被限流了，
-                #     能自己修（重建 profile + 降频），先修再叫人；
-                #   · **验证**（标题「验证码中间页」）→ 必须人工过，代码修不了。
-                # 混在一起的后果很具体：把「能自己修」当成「要人管」，
-                # 用户白扫码；或者反过来，一直不叫人，弹幕默默丢一天。
-                if verify_hits and not degraded_hits:
-                    blind_kind = "verify"
-                elif degraded_hits and not verify_hits:
-                    blind_kind = "degraded"
-                elif verify_hits:
-                    blind_kind = "verify"      # 验证优先（验证更致命）
+                partial_blind = blind_kind == "partial"
+                if partial_blind:
+                    log.error(
+                        f"[检测自检] 第 {blind_rounds} 轮：{total} 个账号里有 "
+                        f"{invisible} 个看不见（{rendered} 个还能看见）"
+                        f"（{blind_kind}：验证 {verify_hits} / 降级 {degraded_hits}）"
+                        f"→ 这些门店的弹幕收不到"
+                    )
                 else:
-                    blind_kind = "unknown"
-                log.error(f"[检测自检] 第 {blind_rounds} 轮：{total} 个账号一个都看不见"
-                          f"（{blind_kind}：验证 {verify_hits} / 降级 {degraded_hits}）")
+                    log.error(f"[检测自检] 第 {blind_rounds} 轮：{total} 个账号一个都看不见"
+                              f"（{blind_kind}：验证 {verify_hits} / 降级 {degraded_hits}）")
                 if blind_rounds >= 2:
                     blind_rounds = 0
                     # ---- 自愈：重建检测用的 profile 副本 ----
@@ -1384,9 +1443,10 @@ async def on_startup():
                                  f"30 分钟内已报过，暂不重复群发")
                     else:
                         notifier_dedupe.mark_sent("blind")
-                        await _notify_blind(recovered=False, rendered=0, total=total,
+                        await _notify_blind(recovered=False, rendered=rendered, total=total,
                                             verify_page=bool(verify_hits),
-                                            degraded=bool(degraded_hits))
+                                            degraded=bool(degraded_hits),
+                                            partial=partial_blind, invisible=invisible)
 
                 # ---- 第二档：看得见在播，却拿不到 room_id ----
                 # 采集器靠 room_id 才能连上去；拿不到 = 弹幕一条都收不到。
