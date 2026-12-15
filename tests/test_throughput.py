@@ -120,7 +120,11 @@ def test_检测并发不超过上限():
     det.detect = _detect
     accounts = [_假账号(f"a{i}") for i in range(14)]
 
-    asyncio.run(det.batch_detect(accounts, max_concurrency=4))
+    # min_request_interval=0：这两个用例测的是**并发上限**，
+    # 不是节流。不显式给 0 就会去读生产配置里的节流间隔
+    # （2026-12-15 降频后是 15 秒 → 14 个账号要跑 210 秒，
+    #  测试会慢到像卡死）。节流本身在 test_detector_throttle.py 里测。
+    asyncio.run(det.batch_detect(accounts, max_concurrency=4, min_request_interval=0.0))
 
     assert live["peak"] <= 4, f"并发峰值 {live['peak']}，超过上限了"
 
@@ -141,7 +145,8 @@ def test_检测默认并发也是限住的():
     det.detect = _detect
     accounts = [_假账号(f"a{i}") for i in range(14)]
 
-    asyncio.run(det.batch_detect(accounts))
+    # 同上：不读生产节流配置（见上面的说明）
+    asyncio.run(det.batch_detect(accounts, min_request_interval=0.0))
 
     assert live["peak"] <= 4, f"并发峰值 {live['peak']}，超过上限了"
 
@@ -157,7 +162,8 @@ def test_检测结果还是全的():
     det.detect = _detect
     accounts = [_假账号(f"a{i}") for i in range(14)]
 
-    result = asyncio.run(det.batch_detect(accounts, max_concurrency=4))
+    # 同上：不读生产节流配置
+    result = asyncio.run(det.batch_detect(accounts, max_concurrency=4, min_request_interval=0.0))
 
     assert len(result) == 14, result
     assert all(v.status for v in result.values())

@@ -50,11 +50,16 @@ _SIGNAL_TEMPLATE_MAP: dict[str, str] = {
     "外观内饰": "config",
     "泛车提及": "model",
     "车型关注": "model",
+    # 「展车看车」（2026-12-15 加）单独一个角度：
+    # 客户问的是「能不能现场看到这台车」，不是问交付周期，
+    # 复用 delivery 会答成「提车周期和价格」（对不上他问的）。
+    "展车看车": "display",
 }
 
 # 「车型关注」不在 rule_scorer.SIGNAL_CATEGORIES 里
 # （它只在「只提车型、没有任何购买行为」时动态产生），单独给个弱信号权重。
-_SIGNAL_EXTRA_WEIGHT: dict[str, int] = {"车型关注": 6}
+# 「展车看车」同理（只在没有别的信号时动态产生）。
+_SIGNAL_EXTRA_WEIGHT: dict[str, int] = {"车型关注": 6, "展车看车": 35}
 
 
 def _signal_weights() -> dict[str, int]:

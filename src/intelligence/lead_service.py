@@ -210,22 +210,35 @@ class LeadService:
     # 旁路：落库 + 推送
     # ============================================================
 
-    async def _handle(self, item: tuple[LiveComment, ScoreResult]):
-        """处理一条命中线索：落库 + 按条件推飞书"""
-        comment, result = item
-        db = get_db()
-        if not db or not db._db:
-            return
+    @staticmethod
+    def build_lead(
+        comment: LiveComment,
+        result: ScoreResult,
+        contact=None,
+    ) -> Optional[Lead]:
+        """把一条命中弹幕组装成 Lead（**不落库**）
 
-        contact = extract_contacts([comment.content])
+        回捞脚本（scripts/backfill_dropped_leads.py）复用这一套装配逻辑，
+        免得「实时入库」和「回捞」两套口径各写一遍、越走越偏。
+
+        Args:
+            comment: 原始弹幕
+            result: 打分结果
+            contact: 已提取的联系方式（不给就自己提一次）
+
+        Returns:
+            Lead；lead_key 取不到时返回 None
+        """
+        if contact is None:
+            contact = extract_contacts([comment.content])
 
         lead_key = comment.user_display_id or comment.user_id or (
             f"{comment.room_id}:{comment.user_nickname}"
         )
         if not lead_key:
-            return
+            return None
 
-        lead = Lead(
+        return Lead(
             lead_key=lead_key,
             user_id=comment.user_id or "",
             display_id=comment.user_display_id or "",
@@ -249,6 +262,20 @@ class LeadService:
             last_hit_at=fmt_dt(comment.create_time),
             source="rule",
         )
+
+    async def _handle(self, item: tuple[LiveComment, ScoreResult]):
+        """处理一条命中线索：落库 + 按条件推飞书"""
+        comment, result = item
+        db = get_db()
+        if not db or not db._db:
+            return
+
+        contact = extract_contacts([comment.content])
+
+        lead = self.build_lead(comment, result, contact)
+        if lead is None:
+            return
+        lead_key = lead.lead_key
 
         try:
             lead_id = await db.upsert_lead(lead)
