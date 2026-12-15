@@ -159,6 +159,11 @@ async def _write(candidates, service: LeadService, sync_bitable: bool) -> int:
                 continue
             if not lead_id:
                 continue
+            # ⚠ 必须回填 lead.id：
+            #   sync_leads_to_bitable 回写 record_id 时要求 lead.id 有值，
+            #   不回填的话本地 bitable_record_id 永远是空的
+            #   → 状态回拉拉不到销售在飞书表里改的字段。
+            lead.id = lead_id
             n += 1
             if sync_bitable:
                 try:
