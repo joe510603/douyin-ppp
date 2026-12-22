@@ -270,6 +270,15 @@ class NotifyConfig(BaseModel):
     alert_ingest_stalled: bool = True
     # 「数据库写不进去了」告警（默认开）。
     alert_db_locked: bool = True
+    # 「触达通道卡住了」告警（默认开，2026-12-22 加）。
+    #
+    # 2026-12-22 实测：12-16 19:55 有一条线索卡在「搜人」那一步，
+    # 消费者串行 → 后面 339 条全堵在队列里，**整整 6 天零触达**。
+    # 而服务活着、网页正常、状态还显示「运行中」——外部完全看不出来。
+    #
+    # 判据：队列里有货，且「距上次跑完一条」超过下面的分钟数。
+    alert_outreach_stalled: bool = True
+    alert_outreach_stalled_minutes: int = 30
 
     # ---- 多维表格（线索表）----
     bitable_enabled: bool = False
@@ -417,6 +426,17 @@ class OutreachConfig(BaseModel):
     # ⚠ 0 是合法取值，代码里判「封顶」必须写 `cap > 0`，
     #   别用 `or 默认值`（0 会被吞成 20）。
     auto_instant_max_per_hour: int = 0
+    # 队列里超过多久的线索**不再**即时触达（秒）
+    #
+    # 「即时触达」的价值是「客户刚问完价、人还在直播间里，这时候回他」——
+    # 隔了大半天的留言没意义，还会把风控额度烧光。
+    # 2026-12-22 实测：通道卡住 6 天后恢复，队列里全是几小时前的线索，
+    # 一次全发出去既没意义又危险。
+    #
+    # ⚠ 跳过 ≠ 丢数据：这些线索还在待触达队列里（pending），
+    #   要发得靠批量触达（auto_mode，用户自己管）。
+    #   0 = 不限制（一直等）。
+    auto_instant_max_age_seconds: int = 3600
     # 两次留言之间的随机延时区间（秒）
     #
     # ⚠ 这两个是**兜底值**：开了 adaptive_delay 之后，实际用的是

@@ -351,3 +351,75 @@ async def notify_ingest_stalled(
     except Exception as e:
         log.error(f"入库停滞告警发送失败: {e}")
         return False, str(e)
+
+
+# ============================================================
+# 6. 触达通道卡住（队列有货，但一条都发不出去）
+# ============================================================
+
+async def notify_outreach_stalled(
+    queued: int,
+    since_last_seconds: int = 0,
+    stuck_leads: int = 0,
+    last_lead: str = "",
+    last_error: str = "",
+    at_open_id: str = "",
+) -> tuple[bool, str]:
+    """即时触达通道卡住 → 告警群红色卡片 + @
+
+    2026-12-22 实测的故障：12-16 19:55 有一条线索卡在「搜人」那一步
+    （浏览器请求没返回），而消费者是**串行**的 → 这一条挂住，
+    后面 339 条全堵在队列里，**整整 6 天一条也没发出去**。
+
+    而外面完全看不出异常：
+      · 服务进程活着、网页能打开
+      · 健康检查只看端口 → 端口通着
+      · 网页上「即时触达：运行中」→ 看着像好的
+      · 队列满了也只是「丢最老的一条」，没人喊
+
+    所以这类故障必须自己喊出来（用户原话：故障必须主动告知）。
+    """
+    try:
+        notifier = _risk_notifier()
+        if notifier is None:
+            return False, "没配告警群 webhook"
+        if not at_open_id:
+            at_open_id = _at_open_id()
+        mins = max(1, int(since_last_seconds // 60))
+        lines = [
+            f"**触达通道卡住了**：队列里排着 **{queued}** 条线索，"
+            f"但**已经 {mins} 分钟一条都没发出去**。",
+            "",
+            "也就是说：线索一直在进池子，但**一条留言/私信都没发出去**。",
+            "",
+            "⚠️ 这类故障是**无声的**：服务活着、网页正常、"
+            "「运行中」也照常显示，只有看队列才知道早就不动了。",
+        ]
+        if last_lead:
+            lines.append("")
+            lines.append(f"卡在处理：`{last_lead}`")
+        if stuck_leads:
+            lines.append("")
+            lines.append(
+                f"有 **{stuck_leads}** 条线索卡在「搜索中/已定位」，"
+                "我已经把它们退回队列（没丢）。"
+            )
+        if last_error:
+            lines.append("")
+            lines.append(f"最后一次错误：`{last_error[:200]}`")
+        lines.append("")
+        lines.append(
+            "我已经加了硬超时（单条卡死不再拖垮整条通道）和自动复位，"
+            "会自己恢复；如果还不行，我会继续报。"
+        )
+        card = _card(
+            "red",
+            "🚨 触达通道卡住了：队列有货，一条都没发出去",
+            lines,
+            at_open_id,
+            "触达停了，请看一下",
+        )
+        return await notifier.send_card(card)
+    except Exception as e:
+        log.error(f"触达停滞告警发送失败: {e}")
+        return False, str(e)

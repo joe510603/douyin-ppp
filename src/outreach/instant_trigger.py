@@ -63,6 +63,33 @@ _QUEUE_MAX = 100
 # 同一条线索最多重试几次（免得一条卡死的线索把队列堵死）
 _MAX_RETRY = 3
 
+# 单条触达的硬超时（秒）
+#
+# 为什么（2026-12-22 实测）：
+# 12-16 19:55 有一条线索卡在「搜人」那一步（浏览器请求没返回），
+# 消费者是**串行**的（一次一条）→ 这一条挂住，后面 339 条全堵在队列里，
+# 整整 **6 天**一条也没发出去，而且**没有任何告警**：
+#   · 健康检查只看端口 → 端口通着
+#   · 网页状态显示「运行中」→ 看着像好的
+#   · 队列塞满了也只是「丢最老的一条」，没人喊
+#
+# 超时怎么定：
+#   · 正常一条触达 10~60 秒
+#   · 撞上「本人操作验证」时 worker 会**合法地**等人来扫码，
+#     那段等待由 captcha_wait_minutes 决定（默认 30 分钟）——
+#     所以基础超时必须比它大，否则会把「等人工」误判成「卡死」。
+#   · 基础 10 分钟；不够时按「等人工的时间 + 5 分钟」算。
+_HARD_TIMEOUT_BASE = 600.0
+
+# 队列里超过这个时间的线索不再即时触达（秒）
+#
+# 「即时触达」的意义是「客户刚问完价、人还在直播间里，这时候回他」——
+# 隔了大半天的留言没有意义，还会把风控额度烧光。
+#
+# ⚠ 跳过的线索**不是丢了**：它还在待触达队列里（pending），
+#   要发得靠批量触达（auto_mode，用户自己管）。
+_STALE_AFTER = 3600.0
+
 
 class InstantTrigger:
     """新线索即时触达触发器
@@ -77,6 +104,20 @@ class InstantTrigger:
         self._task: Optional[asyncio.Task] = None
         # 上次真正发出（开始跑）的时间戳 → 算最小间隔
         self._last_sent_at: float = 0.0
+        # 上次**跑完**一条的时间戳 → 看门狗判「通道卡住」用
+        #（只看 _last_sent_at 不够：一条开始跑、一直不结束，
+        #  「距上次」看起来还很新，实际早就卡死了）
+        self._last_success_at: float = 0.0
+        # **当前正在处理**的那条 + 它开始处理的时间戳
+        #
+        # 为什么必须单独记：
+        #   如果**第一条**就卡死，「上次跑完」永远是 0，
+        #   光看它就判不出卡住（12-16 那次就是第一条卡住的）。
+        #   「当前这条处理了多久」才是卡死的直接指纹。
+        self._in_progress: str = ""
+        self._in_progress_at: float = 0.0
+        # 入队时刻（抖音号 → 时间戳）→ 恢复后跳过「过期」的线索
+        self._enqueued_at: dict[str, float] = {}
         # 最近一小时的发出时间戳 → 算每小时封顶
         self._sent_times: list[float] = []
         # 每条线索的重试次数（没跑成 → 放回队列）
@@ -86,6 +127,7 @@ class InstantTrigger:
         self.stats: dict = {
             "queued": 0, "sent": 0, "dry": 0, "failed": 0,
             "dropped": 0, "not_found": 0, "waiting": 0,
+            "stale": 0, "timeout": 0,
         }
         self.last_error: str = ""
         self.last_lead: str = ""
@@ -111,6 +153,16 @@ class InstantTrigger:
         since_last = 0.0
         if self._last_sent_at:
             since_last = max(0.0, time.time() - self._last_sent_at)
+        # 「距上次**跑完**」—— 通道卡死时这个值会一直涨，
+        # 而「距上次开始」看着还是新的（一条卡住的线索会一直占着「开始」）。
+        since_success = 0.0
+        if self._last_success_at:
+            since_success = max(0.0, time.time() - self._last_success_at)
+        # 「当前这条处理了多久」—— 卡死的直接指纹（第一条就卡住时
+        # 「上次跑完」永远是 0，光看它判不出来）。
+        in_progress_seconds = 0.0
+        if self._in_progress and self._in_progress_at:
+            in_progress_seconds = max(0.0, time.time() - self._in_progress_at)
         return {
             "enabled": self.enabled,
             "configured": bool(o.auto_instant),
@@ -124,8 +176,13 @@ class InstantTrigger:
             "failed": self.stats.get("failed", 0),
             "not_found": self.stats.get("not_found", 0),
             "dropped": self.stats.get("dropped", 0),
+            "stale": self.stats.get("stale", 0),
+            "timeout": self.stats.get("timeout", 0),
             "last_lead": self.last_lead,
             "since_last_seconds": int(since_last),
+            "since_last_success_seconds": int(since_success),
+            "in_progress": self._in_progress,
+            "in_progress_seconds": int(in_progress_seconds),
             "running": bool(self._task and not self._task.done()),
             "last_error": self.last_error,
         }
@@ -167,6 +224,7 @@ class InstantTrigger:
                 log.warning(f"⚠️ {self.last_error}")
                 return False
         self.stats["queued"] = self.stats.get("queued", 0) + 1
+        self._enqueued_at[did] = time.time()
         log.info(f"⚡ 新线索入队（即时触达）：{did}")
         return True
 
@@ -206,6 +264,23 @@ class InstantTrigger:
                 log.info("⚡ 即时触达通道已停止")
                 raise
             try:
+                # ---- 过期的不再发（2026-12-22 加）----
+                #
+                # 通道卡住 6 天后恢复时，队列里全是几小时前的线索。
+                # 「即时触达」的价值是**当场**回他；隔天的留言没意义，
+                # 而且 100 条连着发会把风控额度一次烧光。
+                #
+                # ⚠ 跳过 ≠ 丢数据：这些线索还在待触达队列里（pending），
+                #   要发得靠批量触达（auto_mode，用户自己管）。
+                enq = self._enqueued_at.pop(did, 0.0)
+                age = time.time() - enq if enq else 0.0
+                if enq and age > self._stale_after():
+                    self.stats["stale"] = self.stats.get("stale", 0) + 1
+                    log.info(
+                        f"⚡ 跳过 {int(age // 60)} 分钟前入队的线索：{did}"
+                        f"（它还在待触达队列里，没丢）"
+                    )
+                    continue
                 await self._process(did)
             except asyncio.CancelledError:
                 raise
@@ -275,8 +350,24 @@ class InstantTrigger:
         self.last_lead = did
 
         log.info(f"⚡ 即时触达：{did}（{'干跑' if dry else '真发'}）")
+        self._in_progress = did
+        self._in_progress_at = time.time()
         try:
-            result = await runner.run(limit=1, only=[did], dry_run=dry)
+            result = await self._run_guarded(did, dry)
+        except asyncio.TimeoutError as e:
+            # 单条卡死 → **放弃这条，但通道继续跑**
+            #
+            # 12-16 那次就是一条挂住、整条通道停摆 6 天。
+            # 这里绝不能把整个通道陪葬掉。
+            #
+            # ⚠ 不放回队列：那条线索的 worker 线程可能还活着
+            #   （浏览器请求没返回而已），放回去可能对同一个人发两次。
+            #   它会由看门狗按「卡住超过 1 小时」复位回 pending。
+            self.last_error = f"{did} 触达卡死：{e}"
+            self.stats["failed"] = self.stats.get("failed", 0) + 1
+            self.stats["timeout"] = self.stats.get("timeout", 0) + 1
+            log.error(f"⚡ 即时触达超时，已放弃这条（通道继续跑）：{e}")
+            return
         except Exception as e:
             self.last_error = f"{type(e).__name__}: {e}"
             self.stats["failed"] = self.stats.get("failed", 0) + 1
@@ -290,8 +381,16 @@ class InstantTrigger:
             # 从开始计时的话，实际两条之间的间隔会被压缩成
             # 「间隔 - 本轮耗时」—— 轮跑得越久，间隔越短，越容易撞风控。
             self._mark_attempt()
+            # 「当前这条」清掉（不管跑完、失败还是超时）
+            self._in_progress = ""
+            self._in_progress_at = 0.0
 
         result = result or {}
+
+        # 跑完了（不管发了多少）→ 记一次「通道有进展」。
+        # 看门狗判「卡住」看的就是这个：
+        # 一条卡死的线索会一直占着「开始」，但「跑完」的时间不会更新。
+        self._last_success_at = time.time()
 
         # 撞验证 / 发满 → 和批量轮询一样：暂停 + 飞书红卡，不硬撞
         #
@@ -326,6 +425,85 @@ class InstantTrigger:
             f"干跑 {result.get('dry', 0)}　失败 {result.get('failed', 0)}"
             + (f"　停止原因：{result.get('stopped')}" if result.get("stopped") else "")
         )
+
+    # ================================================================
+    # 硬超时（2026-12-22 加）
+    # ================================================================
+
+    def _hard_timeout(self) -> float:
+        """单条触达最多允许跑多久（秒）
+
+        基础 10 分钟；但撞上「本人操作验证」时 worker 会合法地等人扫码，
+        那段等待由 ``captcha_wait_minutes`` 决定（默认 30 分钟）——
+        超时必须比它大，否则会把「等人工」误判成「卡死」。
+        """
+        base = _HARD_TIMEOUT_BASE
+        try:
+            o = get_config().outreach
+            wait_min = float(getattr(o, "captcha_wait_minutes", 0) or 0)
+        except Exception:
+            wait_min = 0.0
+        if wait_min > 0:
+            base = max(base, wait_min * 60 + 300)
+        return base
+
+    def _stale_after(self) -> float:
+        """队列里超过多久的线索不再即时触达（秒）
+
+        ⚠ 0 是合法取值（= 不限制），别用 ``or 默认值`` ——
+        ``0 or 3600`` 是 3600，会把用户设的「不限制」悄悄变成 1 小时。
+        """
+        try:
+            o = get_config().outreach
+            raw = getattr(o, "auto_instant_max_age_seconds", None)
+            if raw is None:
+                return _STALE_AFTER
+            val = float(raw)
+            if val <= 0:
+                return float("inf")     # 0 = 不限制
+            return val
+        except Exception:
+            return _STALE_AFTER
+
+    async def _run_guarded(self, did: str, dry: bool) -> dict:
+        """跑一轮即时触达，但**不允许它无限期挂着**
+
+        为什么（2026-12-22 实测）：
+        12-16 19:55 有一条线索卡在「搜人」那一步（浏览器请求没返回），
+        消费者是**串行**的（一次一条）→ 这一条挂住，后面 339 条全堵在队列里，
+        整整 6 天一条也没发出去，而且没有任何告警。
+
+        关键：**区分「等人工」和「真卡死」**——
+        撞上抖音的「本人操作验证」时，worker 会停下来等人扫码（合法行为，
+        也会飞书 @ 人），那段时间不该被判成卡死，所以这里给它**续命**；
+        真的没动静（浏览器请求不返回）才判定超时。
+
+        超时后：放弃这一条，**通道继续跑下一条**。
+        """
+        runner = get_outreach_runner()
+        task = asyncio.create_task(
+            runner.run(limit=1, only=[did], dry_run=dry),
+            name=f"instant-touch-{did}",
+        )
+        budget = self._hard_timeout()
+        deadline = time.monotonic() + budget
+        while True:
+            # 轮询间隔按「离截止还剩多久」来定：
+            # 固定 5 秒会让超时最多晚 5 秒才判出来（测试里很明显）。
+            remaining = deadline - time.monotonic()
+            poll = min(5.0, max(0.05, remaining))
+            done, _pending = await asyncio.wait({task}, timeout=poll)
+            if task in done:
+                return task.result() or {}
+            # 正在等人工验证 → 合法等待，续命
+            if getattr(runner, "waiting_human", False):
+                deadline = time.monotonic() + budget
+                continue
+            if time.monotonic() > deadline:
+                task.cancel()
+                raise asyncio.TimeoutError(
+                    f"单条触达超过 {int(budget)} 秒还没结束（判定为卡死）"
+                )
 
     def _requeue(self, did: str, reason: str = "") -> None:
         """没跑成 → 放回队列，等下一轮再试

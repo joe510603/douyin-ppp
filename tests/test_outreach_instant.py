@@ -86,6 +86,17 @@ def cfg_instant(monkeypatch):
     o.auto_instant_max_per_hour = 0   # 0 = 不封顶
     o.daily_limit = 100
     yield o
+    # ⚠ 这里写回的是**硬编码**的默认值，不是原值 ——
+    #   改全局配置单例这件事本身是个隐患（后面别的测试会看到
+    #   「触达关着 / daily_limit=100」这些假状态）。
+    #   但改成「原样恢复」会让 10 个依赖这个假状态的用例一起挂
+    #   （它们并没有自己的配置 fixture）——
+    #   那属于另一个独立问题（测试之间的隐式耦合），不在这次改动里动。
+    #
+    #   2026-12-22 实测踩到过：正是这个污染让
+    #   tests/test_outreach_stall_guard.py 出现
+    #   「单独跑通过、全量跑失败」。那边的做法是**不依赖全局配置**，
+    #   自己 pin 一份（见该文件 _pin_config）。
     o.auto_instant = False
     o.auto_instant_dry_run = True
     o.auto_instant_gap_seconds = 30

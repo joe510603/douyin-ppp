@@ -591,10 +591,27 @@ def create_outreach_page():
                         f"已发 {st.get('sent', 0)}　干跑 {st.get('dry', 0)}　"
                         f"失败 {st.get('failed', 0)}"
                     )
-                    if st.get("since_last_seconds"):
-                        bits.append(f"距上次 {st['since_last_seconds']} 秒")
+                    # ⚠ 显示「距上次**跑完**」而不是「距上次开始」——
+                    #   12-22 实测：一条线索卡住时，「开始」的时间不再更新，
+                    #   看着一直很新，实际早就停摆 6 天了（这里显示的是 507853 秒）。
+                    since_done = int(st.get("since_last_success_seconds") or 0)
+                    if since_done:
+                        bits.append(f"距上次跑完 {since_done} 秒")
+                    elif st.get("since_last_seconds"):
+                        bits.append(f"距上次开始 {st['since_last_seconds']} 秒")
+                    if st.get("timeout"):
+                        bits.append(f"卡死放弃 {st['timeout']} 条")
+                    if st.get("stale"):
+                        bits.append(f"过期跳过 {st['stale']} 条")
                     if st.get("last_error"):
                         bits.append(f"（{st['last_error']}）")
+                    # 队列有货、但很久没跑完一条 → 明说「卡住了」，
+                    # 别再显示成「运行中」让人以为一切正常。
+                    if (
+                        st.get("queued", 0) > 0
+                        and since_done > 1800
+                    ):
+                        bits.append("⚠️ 已卡住（队列有货但发不出去）")
                     instant_status.text = "　".join(bits)
 
                 def _save_instant_settings():

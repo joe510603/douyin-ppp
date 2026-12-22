@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import signal
 import sys
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -1174,6 +1175,231 @@ async def zero_lead_watchdog_loop():
             log.warning(f"零线索看门狗异常: {e}")
 
 
+def _judge_outreach_stalled(
+    queued: int,
+    since_last_success_seconds: int,
+    in_progress_seconds: int = 0,
+    waiting_human: bool = False,
+    stall_minutes: int = 30,
+) -> bool:
+    """判「触达通道卡住了」—— 纯函数，可单测
+
+    判据：
+      · 队列里有货（queued > 0）
+      · 且下面**任一**成立：
+          · 「距上次**跑完**一条」超过阈值
+          · 「当前这条**处理了**多久」超过阈值
+            （第一条就卡死时，「上次跑完」永远是 0，光看它判不出来）
+
+    ⚠ 为什么看「跑完」而不是「开始」：
+      一条卡住的线索会一直占着「开始」那个时间点，
+      那个值看着一直很新，实际早就停摆 6 天了。
+
+    ⚠ 从来没跑完过（刚启动、队列刚有货）→ 不算卡住。
+
+    ⚠ 正在等人工验证（抖音要求本人操作，用户在扫码）→ **不算卡死**。
+    """
+    if waiting_human:
+        return False
+    if queued <= 0:
+        return False
+    limit = max(1, int(stall_minutes)) * 60
+    if since_last_success_seconds >= limit:
+        return True
+    if in_progress_seconds >= limit:
+        return True
+    return False
+
+
+async def outreach_stall_watchdog_loop():
+    """看门狗：「触达通道卡住了」→ 飞书告警 + 自动复位卡住的线索
+
+    为什么需要这个（2026-12-22 实测）
+    --------------------------------
+    12-16 19:55 有一条线索卡在「搜人」那一步（浏览器请求没返回），
+    而即时触达的消费者是**串行**的（一次一条）→
+    这一条挂住，后面 339 条全堵在队列里，**整整 6 天一条也没发出去**。
+
+    而外面完全看不出异常：
+      · 服务进程活着、网页能打开
+      · 健康检查只看端口 → 端口通着
+      · 网页上「即时触达：运行中」→ 看着像好的
+      · 队列满了也只是「丢最老的一条」，没人喊
+
+    判据（两个都满足才算卡住，避免误报）：
+      · 队列里有货（queued > 0）
+      · 且「距上次**跑完**一条」超过阈值（默认 30 分钟）
+        —— 只看「距上次开始」不够：一条卡住的线索会一直占着「开始」，
+        那个值看着一直很新，实际早就卡死了。
+
+    动作：
+      · 发飞书红卡 + @（30 分钟冷却，防刷屏）
+      · 把卡在「搜索中/已定位」超过 1 小时的线索退回队列
+        （这两个状态都不是终态，不退回去它们就永远没人管）
+    """
+    from src.config import get_config
+
+    await asyncio.sleep(240)          # 启动后先缓一会儿
+    last_alert_at = 0.0
+    while True:
+        try:
+            await asyncio.sleep(300)   # 每 5 分钟查一次
+            cfg = get_config()
+            if not getattr(cfg.notify, "alert_outreach_stalled", True):
+                continue
+
+            from src.outreach.instant_trigger import get_instant_trigger
+
+            it = get_instant_trigger()
+            st = it.status()
+            queued = int(st.get("queued") or 0)
+            # 「距上次跑完一条」；从没跑完过（刚启动）按 0 算
+            since_success = int(st.get("since_last_success_seconds") or 0)
+            # 「当前这条处理了多久」—— 第一条就卡死时唯一能看出来的信号
+            in_progress = int(st.get("in_progress_seconds") or 0)
+            # 正在等人工验证（抖音要本人操作）→ 不算卡死
+            waiting_human = False
+            try:
+                from src.outreach.runner import get_outreach_runner
+
+                waiting_human = bool(get_outreach_runner().waiting_human)
+            except Exception:
+                waiting_human = False
+            stall_min = int(getattr(cfg.notify, "alert_outreach_stalled_minutes", 30) or 30)
+            # 阈值必须比「等人扫码」的时长大，否则会把合法的等待误报成卡死
+            try:
+                captcha_min = int(getattr(cfg.outreach, "captcha_wait_minutes", 0) or 0)
+            except Exception:
+                captcha_min = 0
+            if captcha_min:
+                stall_min = max(stall_min, captcha_min + 5)
+
+            # 卡在「搜索中/已定位」超过 1 小时的线索 → 退回队列
+            stuck = await _release_stuck_outreach_leads(older_minutes=60)
+
+            # 把触达通道的状态写成文件 —— 给**独立的**健康检查 job 看。
+            #
+            # 为什么（2026-12-22 实测教训）：
+            # 这次故障里，应用内部的看门狗全都没报（它们盯的是采集侧），
+            # 而「端口通着」也不代表触达通道是活的。
+            # 独立的 job 读这个文件，就能在应用自己瞎了的时候喊人。
+            stalled = _judge_outreach_stalled(
+                queued, since_success, in_progress, waiting_human, stall_min
+            )
+            _write_outreach_health({
+                "ts": int(time.time()),
+                "queued": queued,
+                "since_last_success_seconds": since_success,
+                "in_progress_seconds": in_progress,
+                "in_progress": str(st.get("in_progress") or ""),
+                "waiting_human": waiting_human,
+                "stalled": stalled,
+                "running": bool(st.get("running")),
+                "last_lead": str(st.get("last_lead") or ""),
+                "last_error": str(st.get("last_error") or ""),
+                "stuck_leads": stuck,
+            })
+
+            if not stalled:
+                continue
+
+            if time.time() - last_alert_at < 1800:
+                continue    # 30 分钟冷却，防刷屏
+            last_alert_at = time.time()
+
+            log.error(
+                f"🚨 触达通道卡住：队列 {queued} 条，"
+                f"距上次跑完 {since_success // 60} 分钟没动过"
+            )
+            try:
+                from src.notify.alerts import notify_outreach_stalled
+
+                ok, err = await notify_outreach_stalled(
+                    queued=queued,
+                    since_last_seconds=since_success,
+                    stuck_leads=stuck,
+                    # 第一条就卡住时「距上次跑完」是 0，
+                    # 那就报「卡在处理哪条」，别报成空
+                    last_lead=str(st.get("in_progress") or st.get("last_lead") or ""),
+                    last_error=str(st.get("last_error") or ""),
+                )
+                if ok:
+                    log.error("🚨 已发飞书告警：触达通道卡住")
+                else:
+                    log.error(f"🚨 触达停滞告警发送失败: {err}")
+            except Exception as e:
+                log.error(f"🚨 触达停滞告警异常: {e}")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.warning(f"触达停滞看门狗异常: {e}")
+
+
+def _write_outreach_health(payload: dict) -> None:
+    """把触达通道的状态写成文件（给独立的健康检查 job 读）
+
+    ⚠ 写失败**不能**影响看门狗本身 —— 这里只记日志。
+    """
+    import json
+
+    path = Path(__file__).resolve().parent / "data" / ".outreach_health"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(payload, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except Exception as e:
+        log.warning(f"写触达健康文件失败: {e}")
+
+
+async def _release_stuck_outreach_leads(older_minutes: int = 60) -> int:
+    """把卡在「搜索中/已定位」超过 N 分钟的线索退回待触达队列
+
+    这两个状态都不是终态，而待触达队列只挑 pending/not_found ——
+    卡在这里的线索就**永远没人管**（实测卡过 3 条出不来）。
+
+    ⚠ 只复位「卡够久」的：正在跑的那条（status 刚写上去几秒）不能碰。
+    """
+    from src.storage.db_storage import get_db
+
+    db = get_db()
+    if not db or not getattr(db, "_db", None):
+        return 0
+    cur = await db._db.execute(
+        "SELECT id FROM leads "
+        "WHERE outreach_status IN ('searching','found') "
+        "  AND updated_at < datetime('now','localtime', ?) ",
+        [f"-{int(older_minutes)} minutes"],
+    )
+    rows = await cur.fetchall()
+    await close_cursor(cur)
+    ids = [int(r[0]) for r in rows if r and r[0] is not None]
+    if not ids:
+        return 0
+    # 直接用 SQL 复位（不再开一条 store 连接，省事也省一次锁竞争）
+    for lid in ids:
+        try:
+            await db._db.execute(
+                "UPDATE leads SET outreach_status='pending', "
+                "outreach_note='上一轮中断，超过 %d 分钟没动，已重新排队' "
+                "WHERE id=? AND outreach_status IN ('searching','found')",
+                [int(older_minutes), lid],
+            )
+        except Exception:
+            continue
+    try:
+        await db._db.commit()
+    except Exception:
+        pass
+    if ids:
+        log.warning(
+            f"♻️ 已把 {len(ids)} 条卡在「搜索中/已定位」的线索退回队列"
+            f"（超过 {older_minutes} 分钟没动）"
+        )
+    return len(ids)
+
+
 async def _count_today_chats_and_leads() -> tuple[int, int]:
     """今天（本地时区）的聊天弹幕数 + 新建线索数
 
@@ -1247,6 +1473,17 @@ async def on_startup():
         ingest_stall_watchdog_loop(), name="ingest-stall-watchdog"
     )
     log.info("入库停滞看门狗已启动（每 10 分钟查一次）")
+
+    # 「触达通道卡住了」看门狗（2026-12-22 加）
+    #
+    # 为什么必须单独一个：采集侧的看门狗盯的是「弹幕 → 入库 → 建线索」，
+    # **完全没覆盖「线索 → 触达」这一段**。
+    # 12-16→12-22 那 6 天里，弹幕一直在收、线索一直在建（每天 13~67 条），
+    # 所有看门狗都显示「一切正常」—— 但一条都没发出去。
+    state._outreach_stall_task = loop.create_task(
+        outreach_stall_watchdog_loop(), name="outreach-stall-watchdog"
+    )
+    log.info("触达停滞看门狗已启动（每 5 分钟查一次）")
 
     # 回拉飞书表里销售改过的状态（双向字段的另一条腿）
     if get_config().notify.bitable_enabled:
