@@ -1243,7 +1243,6 @@ async def outreach_stall_watchdog_loop():
     last_alert_at = 0.0
     while True:
         try:
-            await asyncio.sleep(300)   # 每 5 分钟查一次
             cfg = get_config()
             if not getattr(cfg.notify, "alert_outreach_stalled", True):
                 continue
@@ -1333,6 +1332,12 @@ async def outreach_stall_watchdog_loop():
             raise
         except Exception as e:
             log.warning(f"触达停滞看门狗异常: {e}")
+        finally:
+            # 睡在 finally 里：循环体里那些 `continue` 也会走到这里
+            # （睡在末尾的话，continue 会跳过它 → 变成空转烧 CPU）。
+            # 这样启动后第一个周期（约 4 分钟）就能写健康文件，
+            # 独立健康检查 job 不用白等 9 分钟才发现「看门狗没动」。
+            await asyncio.sleep(300)   # 每 5 分钟查一次
 
 
 def _write_outreach_health(payload: dict) -> None:
