@@ -412,6 +412,34 @@ class InstantTrigger:
                 reason=str(result.get("error") or result.get("stopped") or "没跑成"),
             )
             return
+
+        # ⚠ 2026-12-22：核对这一轮处理的**是不是**我指定的那条。
+        #
+        # 背景：插队逻辑（worker._promote_hot_leads）每处理一条之前会重查队列，
+        # 那一查不带 only 过滤 → 曾经会把**别的线索**换上来，
+        # 指定的线索被 pop 掉 → 实际处理了别人，我指定的那条被静默跳过
+        # （它还留在 pending，但错失了即时触达窗口，而且没人知道）。
+        #
+        # 插队已修（只在 only 名单里插）。这里再加一道校验兜底：
+        # 万一以后谁又动了插队，这里立刻发现 → 把线索放回队列 + 报错误，
+        # 而不是悄无声息地做无用功。
+        #
+        # ⚠ ``touched`` 这个字段是 worker 新加的：
+        #   - 字段**不存在** → 没法核对（老 worker）→ 不当成跑偏，别误报
+        #   - 字段**存在但没我这条** → 跑偏了 → 放回队列 + 报错
+        touched_raw = result.get("touched")
+        if touched_raw is not None:
+            touched = [str(x) for x in touched_raw if str(x).strip()]
+            if did.lower() not in {t.lower() for t in touched}:
+                got = "、".join(touched) if touched else "（一条都没处理）"
+                self.last_error = f"指定 {did}，实际处理 {got}"
+                log.error(
+                    f"⚡ 即时触达跑偏了：{self.last_error} → {did} 放回队列重试"
+                )
+                self.stats["failed"] = self.stats.get("failed", 0) + 1
+                self._requeue(did, reason="实际处理的不是指定的那条")
+                return
+
         self.stats["sent"] = self.stats.get("sent", 0) + int(result.get("sent") or 0)
         self.stats["dry"] = self.stats.get("dry", 0) + int(result.get("dry") or 0)
         self.stats["failed"] = self.stats.get("failed", 0) + int(result.get("failed") or 0)

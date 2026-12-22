@@ -1092,6 +1092,13 @@ class OutreachWorker:
         dry = bool(o.dry_run if dry_run is None else dry_run)
         self._dry = dry
         self._silent_blocks = 0
+        # 本轮「只处理这些抖音号」的名单（空集合 = 不限）。
+        #
+        # ⚠ 2026-12-22 必须有这个：插队逻辑（``_promote_hot_leads``）每处理一条
+        # 之前会**重新查一遍队列**，那一查不带 only 过滤 → 会把别的线索换上来，
+        # 指定的线索反被 pop 掉（实测：指定 A，实际处理了 B）。
+        # 即时触达线上跑的就是 ``run(limit=1, only=[did])`` → 同一个坑。
+        self._only_set: set[str] = set()
         # 每轮从头开始（同一个 worker 对象可能被复用跑多轮）
         self.stop_reason = ""
         self._stop_kind = ""
@@ -1137,6 +1144,7 @@ class OutreachWorker:
 
         if only:
             only_set = {str(x).strip().lower() for x in only if str(x).strip()}
+            self._only_set = only_set
             leads = [ld for ld in leads if str(ld.get("display_id") or "").lower() in only_set]
             self.log(f"   只处理指定的 {len(leads)} 条")
 
@@ -1167,6 +1175,8 @@ class OutreachWorker:
             "ok": True, "total": len(picked), "sent": 0, "failed": 0,
             "skipped": skipped, "dry": 0, "dry_run": dry, "stopped": "",
             "not_found": 0, "messaged": 0,
+            # 这一轮实际处理了哪几条抖音号（给即时触达核对用）
+            "touched": [],
             # 「退回队列」的条数（2026-11-27 加）
             #
             # 为什么要单独列出来：以前一轮跑完只显示
@@ -1242,6 +1252,10 @@ class OutreachWorker:
                         self._promote_hot_leads(picked, idx)
                     lead = picked[idx]
                     idx += 1
+                    # 记下这一轮**实际处理了谁**（即时触达要拿它核对：
+                    # 指定的那条有没有真的被处理，见 src/outreach/instant_trigger.py）
+                    summary.setdefault("touched", []).append(
+                        str(lead.get("display_id") or ""))
                     # 记下「手上正在处理哪条」——
                     # 轮次异常结束时靠它把这条退回队列（见 _release_current_lead）
                     self._current_lead = lead
@@ -1755,10 +1769,25 @@ class OutreachWorker:
         cur_hit = str(current.get("last_hit_at") or "")
         in_batch = {str(ld.get("display_id") or "") for ld in picked}
         dedupe_days = int(o.dedupe_days or 30)
+        # 本轮「只处理这些抖音号」的名单（空 = 不限，见 run() 里的说明）
+        only_set = getattr(self, "_only_set", set()) or set()
+        skipped_by_only = 0
 
         for ld in fresh:
             did = str(ld.get("display_id") or "")
             if not did or did in in_batch:
+                continue
+            # ⚠ 2026-12-22：指定了名单时，插队只能在名单里插。
+            #
+            # 不加这道闸的后果（实测复现）：
+            #   run(limit=1, only=["A"]) → 名单里只有 A，
+            #   插队却把更新的 B 换上来、同时 pop 掉 A →
+            #   **实际处理了 B，A 被静默跳过**（A 还留在 pending，但没人知道）。
+            #
+            # 即时触达线上跑的就是 run(limit=1, only=[did]) → 同一个坑：
+            # 新线索会被更新的线索顶掉，错失即时触达窗口。
+            if only_set and did.lower() not in only_set:
+                skipped_by_only += 1
                 continue
             # ⚠ 别插队「搜不到」的人（2026-11-13 现场踩到的坑）
             #
@@ -1788,7 +1817,11 @@ class OutreachWorker:
             self.log(
                 f"  ⏫ 新进来的线索插到前面：{did}　{ld.get('nickname') or ''}"
             )
+            if skipped_by_only:
+                self.log(f"     （另有 {skipped_by_only} 条不在本轮指定名单里，没插队）")
             return 1
+        if skipped_by_only:
+            self.log(f"  ⏫ 插队已跳过 {skipped_by_only} 条（不在本轮指定的名单里）")
         return 0
 
     def _post_with_human_help(self, dy: Douyin, aweme_id: str, text: str,
