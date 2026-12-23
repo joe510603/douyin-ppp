@@ -27,6 +27,9 @@
     # 测「弹幕在收但没进库」卡片
     .venv/bin/python scripts/test_alerts.py ingest
 
+    # 测「批量触达卡住」卡片
+    .venv/bin/python scripts/test_alerts.py batch-stalled
+
     # 全测
     .venv/bin/python scripts/test_alerts.py all
 """
@@ -94,6 +97,17 @@ async def _test_ingest() -> bool:
     return ok
 
 
+async def _test_batch_stalled() -> bool:
+    from src.notify.alerts import notify_outreach_batch_stalled
+
+    ok, err = await notify_outreach_batch_stalled(
+        stuck_minutes=95,
+        current="【测试】dy_test_batch_stalled，不是真的卡住",
+    )
+    print(f"{'✅' if ok else '❌'} 批量触达卡住卡片：{err or '已发出'}")
+    return ok
+
+
 async def main() -> int:
     which = (sys.argv[1] if len(sys.argv) > 1 else "all").lower()
     results = []
@@ -107,8 +121,11 @@ async def main() -> int:
         results.append(await _test_db_locked())
     if which in ("ingest", "stall", "all"):
         results.append(await _test_ingest())
+    if which in ("batch-stalled", "batch", "batchstalled", "all"):
+        results.append(await _test_batch_stalled())
     if not results:
-        print("用法：phone / zero-leads / blind / db-locked / ingest / all")
+        print("用法：phone / zero-leads / blind / db-locked / ingest / "
+              "batch-stalled / all")
         return 2
     return 0 if all(results) else 1
 
