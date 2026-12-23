@@ -43,6 +43,7 @@ sys.path.insert(0, str(ROOT))
 import app as app_mod  # noqa: E402
 from src.outreach.instant_trigger import (  # noqa: E402
     InstantTrigger,
+    is_contention,
     is_session_level_error,
 )
 from src.outreach.runner import OutreachRunner  # noqa: E402
@@ -282,9 +283,36 @@ def _busy_trigger(monkeypatch) -> InstantTrigger:
     return it
 
 
-def test_已有触达任务在跑算会话级故障():
-    """⚠ 当成单条失败 → 重试 3 次 90 秒就放弃 → 新线索被丢出即时队列"""
-    assert is_session_level_error("已有触达任务在跑") is True
+def test_已有触达任务在跑是排队_不是会话级故障():
+    """⚠ 2026-12-24 修正：一度把它归成会话级 → 会触发
+    「全通道退避 + 飞书告警 + 健康检查重启服务」
+    → **反而把正在跑的批量那一轮杀掉**（自己打自己）。
+
+    它只是排队：批量占着浏览器，两条通道共用一个浏览器而已。"""
+    assert is_contention("已有触达任务在跑") is True
+    assert is_session_level_error("已有触达任务在跑") is False
+
+
+def test_排队不算失败_线索不会被丢出即时队列(monkeypatch):
+    """⚠ 当成单条级失败 → 重试 3 次 90 秒就放弃
+    → 批量跑一轮的那 40 分钟里进来的新线索全被丢出即时队列。"""
+    it = _busy_trigger(monkeypatch)
+    it._requeue("dy_busy", reason="已有触达任务在跑")
+    # 线索还在队列里
+    assert it._queue.qsize() >= 1
+    # 没有被记成「失败过一次」（否则 3 次就被放弃）
+    assert it._retries.get("dy_busy", 0) == 0
+    # 没有把整条通道打成会话级故障（那会触发告警 + 重启服务）
+    assert it.status()["session_error"] == ""
+
+
+def test_排队时不会退避整条通道(monkeypatch):
+    """会话级退避会把 session_error 写进健康文件 →
+    健康检查看到就重启服务 → 正在跑的批量那一轮被杀。"""
+    it = _busy_trigger(monkeypatch)
+    it._requeue("dy_busy", reason="已有触达任务在跑")
+    assert it._session_blocked_until == 0.0
+    assert it._session_blocks == 0
 
 
 def test_已有触达任务在跑不刷新距上次跑完(monkeypatch):
