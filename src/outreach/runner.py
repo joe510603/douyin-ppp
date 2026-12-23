@@ -481,7 +481,7 @@ class OutreachRunner:
                 limit, dry_run, only, delay_min, delay_max, sort_by,
             )
         except Exception as e:
-            log.error(f"触达任务异常: {e}", exc_info=True)
+            log.opt(exception=True).error(f"触达任务异常: {e}")
             result = {"ok": False, "error": str(e), "total": 0,
                       "sent": 0, "failed": 0, "skipped": 0}
         finally:

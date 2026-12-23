@@ -162,7 +162,7 @@ def create_outreach_page():
         try:
             result = await runner.login(timeout=300)
         except Exception as e:
-            log.error(f"扫码登录失败: {e}", exc_info=True)
+            log.opt(exception=True).error(f"扫码登录失败: {e}")
             outreach_status.text = f"登录失败：{e}"
             ui.notify(f"登录失败：{e}", type="negative")
             return
@@ -229,7 +229,7 @@ def create_outreach_page():
                                       # 就该把浏览器开起来让他把拼图过了。
                                       bypass_verify_cooldown=True)
         except Exception as e:
-            log.error(f"触达任务失败: {e}", exc_info=True)
+            log.opt(exception=True).error(f"触达任务失败: {e}")
             outreach_status.text = f"触达失败: {e}"
             ui.notify(f"触达失败: {e}", type="negative")
             return

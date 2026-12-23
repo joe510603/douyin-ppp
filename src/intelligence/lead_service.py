@@ -107,7 +107,7 @@ class LeadService:
             try:
                 await self._handle(item)
             except Exception as e:
-                log.error(f"实时线索处理失败: {e}", exc_info=True)
+                log.opt(exception=True).error(f"实时线索处理失败: {e}")
             finally:
                 self._queue.task_done()
 

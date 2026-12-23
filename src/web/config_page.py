@@ -121,10 +121,10 @@ def create_config_page():
 
             except ImportError as e:
                 ui.notify(f"Playwright 未安装，请先运行: pip install playwright && playwright install chromium", type="negative", timeout=8000)
-                log.error(f"Playwright 未安装: {e}")
+                log.opt(exception=True).error(f"Playwright 未安装: {e}")
             except Exception as e:
                 ui.notify(f"获取失败: {e}", type="negative", timeout=5000)
-                log.error(f"自动获取 Cookie 失败: {e}", exc_info=True)
+                log.error(f"自动获取 Cookie 失败: {e}")
             finally:
                 btn_fetch_dy.props(remove="loading")
 
@@ -200,10 +200,10 @@ def create_config_page():
 
             except ImportError as e:
                 ui.notify(f"Playwright 未安装，请先运行: pip install playwright && playwright install chromium", type="negative", timeout=8000)
-                log.error(f"Playwright 未安装: {e}")
+                log.opt(exception=True).error(f"Playwright 未安装: {e}")
             except Exception as e:
                 ui.notify(f"获取失败: {e}", type="negative", timeout=5000)
-                log.error(f"自动获取 Cookie 失败: {e}", exc_info=True)
+                log.error(f"自动获取 Cookie 失败: {e}")
             finally:
                 btn_fetch_dy_video.props(remove="loading")
 

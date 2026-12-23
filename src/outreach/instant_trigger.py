@@ -63,6 +63,54 @@ _QUEUE_MAX = 100
 # 同一条线索最多重试几次（免得一条卡死的线索把队列堵死）
 _MAX_RETRY = 3
 
+# 「会话级故障」的退避阶梯（秒）
+#
+# 2026-12-23 实测踩到的坑：会话级故障被当成「这一条线索的问题」处理 →
+# 重试 3 次（每次隔 30 秒 = 90 秒）就放弃 → 这条线索从此停在「待触达」，
+# 而**通道其实还坏着** → 后面每条新线索都重蹈覆辙。
+# 用户看到的现象就是「今天的线索全是待触达，一条都没发出去」。
+#
+# 所以：会话级故障 → **全通道一起退避**（2 分钟 → 30 分钟封顶），
+# 期间新线索在队列里排队等；退避到期自动恢复。
+_SESSION_BACKOFF = (120, 240, 480, 960, 1800, 1800, 1800, 1800)
+# 同一个会话级故障最多连续退避几次（超过就彻底放弃这条 + 告警）
+_SESSION_MAX_BLOCK = len(_SESSION_BACKOFF)
+
+
+def is_session_level_error(reason: str) -> bool:
+    """这个失败是「通道/平台」的问题，还是「这一条线索」的问题？
+
+    会话级（**不是**这条线索的锅）：
+      · 会话被平台降级（对照账号也打不开）
+      · 浏览器起不来 / profile 被占
+      · Playwright 实例泄漏（"Sync API inside the asyncio loop"）
+      · 登录失效、撞验证、风控冷却
+
+    单条级（这条线索自己的问题）：搜不到人、没作品、私信额度没了、话术被拦。
+
+    ⚠ 判错的后果不对称：
+      把单条级当会话级 → 一条烂线索把整条通道拖住（大家陪它等）；
+      把会话级当单条级 → **通道坏了但看不出来**，每条线索 90 秒就被放弃，
+      静默停在「待触达」（2026-12-23 实测：通道死了 9 小时没人知道）。
+    """
+    text = str(reason or "")
+    markers = (
+        "对照账号也打不开",     # 会话被降级
+        "降级",
+        "浏览器",              # 浏览器起不来 / profile 被占用
+        "asyncio loop",        # Playwright 实例泄漏
+        "登录失效",
+        "未登录",
+        "扫码",
+        "验证",
+        "限流",
+        "风控",
+        "冷却",
+        "作品列表抓不到",
+    )
+    return any(m in text for m in markers)
+
+
 # 单条触达的硬超时（秒）
 #
 # 为什么（2026-12-22 实测）：
@@ -122,6 +170,21 @@ class InstantTrigger:
         self._sent_times: list[float] = []
         # 每条线索的重试次数（没跑成 → 放回队列）
         self._retries: dict[str, int] = {}
+        # ---- 会话级退避（2026-12-23 加）----
+        #
+        # 通道坏了（浏览器起不来 / 平台降级 / 实例泄漏）时，
+        # **不能**把每条线索都「重试 3 次就放弃」——
+        # 那样每条线索 90 秒就被放弃、静默停在「待触达」，
+        # 而通道其实还坏着 → 用户看到的现象是「今天全是待触达」。
+        #
+        # 现在改成：全通道一起退避（2 分钟 → 30 分钟封顶），
+        # 线索在队列里等；退避到期自动恢复；一直不行才告警 + 放弃。
+        self._session_error: str = ""
+        self._session_blocked_until: float = 0.0
+        self._session_blocks: int = 0
+        self._session_alert_at: float = 0.0
+        # 每条线索「下次可以再试」的时间戳（退避用）
+        self._next_at: dict[str, float] = {}
         # 干跑模式下也算「发出」吗？**算** —— 干跑照样发搜索请求，
         # 照样消耗风控额度，所以节流必须一样。
         self.stats: dict = {
@@ -183,6 +246,12 @@ class InstantTrigger:
             "since_last_success_seconds": int(since_success),
             "in_progress": self._in_progress,
             "in_progress_seconds": int(in_progress_seconds),
+            # ---- 会话级退避（2026-12-23）----
+            # 「通道坏了，在等它恢复」——网页上要能看出来，
+            # 否则又是一句「运行中」骗人。
+            "session_error": self._session_error,
+            "session_blocked_seconds": int(
+                max(0.0, self._session_blocked_until - time.time())),
             "running": bool(self._task and not self._task.done()),
             "last_error": self.last_error,
         }
@@ -281,12 +350,31 @@ class InstantTrigger:
                         f"（它还在待触达队列里，没丢）"
                     )
                     continue
+
+                # ---- 退避：还没到重试时间 → 先放回队尾（2026-12-23）----
+                #
+                # 会话级故障时，线索不能「重试 3 次就放弃」——
+                # 那样它会静默停在「待触达」，而通道还坏着。
+                # 现在退避到点自动再试，线索一直在队列里等着。
+                wait = self._retry_after(did)
+                if wait > 0:
+                    try:
+                        self._queue.put_nowait(did)
+                    except asyncio.QueueFull:
+                        pass
+                    self.last_error = (
+                        f"{did} 等通道恢复（还有 {int(wait // 60) + 1} 分钟）"
+                        f"：{self._session_error or '通道暂时不可用'}"
+                    )
+                    await asyncio.sleep(min(wait, 30))
+                    continue
+
                 await self._process(did)
             except asyncio.CancelledError:
                 raise
             except Exception as e:
                 self.last_error = f"{type(e).__name__}: {e}"
-                log.error(f"⚡ 即时触达异常：{e}", exc_info=True)
+                log.opt(exception=True).error(f"⚡ 即时触达异常：{e}")
             finally:
                 try:
                     self._queue.task_done()
@@ -366,12 +454,12 @@ class InstantTrigger:
             self.last_error = f"{did} 触达卡死：{e}"
             self.stats["failed"] = self.stats.get("failed", 0) + 1
             self.stats["timeout"] = self.stats.get("timeout", 0) + 1
-            log.error(f"⚡ 即时触达超时，已放弃这条（通道继续跑）：{e}")
+            log.opt(exception=True).error(f"⚡ 即时触达超时，已放弃这条（通道继续跑）：{e}")
             return
         except Exception as e:
             self.last_error = f"{type(e).__name__}: {e}"
             self.stats["failed"] = self.stats.get("failed", 0) + 1
-            log.error(f"⚡ 即时触达失败：{e}", exc_info=True)
+            log.error(f"⚡ 即时触达失败：{e}")
             self._requeue(did, reason=str(e))
             return
         finally:
@@ -413,6 +501,22 @@ class InstantTrigger:
             )
             return
 
+        # ---- 会话级故障（worker 自己把线索退回 pending 了）----
+        #
+        # 场景：抖音把会话降级了（对照账号也打不开）/ 作品接口被挡 →
+        # worker 判断「这不是这个人的问题」→ 把线索退回 pending，
+        # **但这条线索就此离开了即时触达队列** → 静默停在「待触达」。
+        #
+        # 2026-12-23 实测：通道坏着的时候，今天的新线索一条都没发出去，
+        # 飞书表上全是「待触达」，而没人知道为什么。
+        #
+        # 现在：会话级 → 全通道退避 + 这条线索**放回即时队列**等恢复。
+        if result.get("session_blocked"):
+            self._block_session(
+                str(result.get("session_error") or "通道暂时不可用（会话被降级）"))
+            self._defer(did)
+            return
+
         # ⚠ 2026-12-22：核对这一轮处理的**是不是**我指定的那条。
         #
         # 背景：插队逻辑（worker._promote_hot_leads）每处理一条之前会重查队列，
@@ -446,6 +550,13 @@ class InstantTrigger:
         self.stats["not_found"] = (
             self.stats.get("not_found", 0) + int(result.get("not_found") or 0)
         )
+        # 跑通了 → 通道恢复了 → 退避阶梯归零（下次再坏从头开始）
+        if result.get("sent") or result.get("dry"):
+            if self._session_blocks:
+                log.info("⚡ 触达通道恢复了，退避阶梯归零")
+            self._session_blocks = 0
+            self._session_error = ""
+            self._session_blocked_until = 0.0
         self.last_error = str(result.get("stopped") or "")
 
         log.info(
@@ -536,18 +647,33 @@ class InstantTrigger:
     def _requeue(self, did: str, reason: str = "") -> None:
         """没跑成 → 放回队列，等下一轮再试
 
-        重试次数有上限（``_MAX_RETRY``），免得一条卡死的线索把队列堵死。
+        两类失败，处理方式完全不同（2026-12-23）：
+        · **会话级**（浏览器坏了 / 平台降级 / 实例泄漏 / 登录失效）
+          → 不是这条线索的锅，是**通道**的锅。
+          → 全通道一起退避（2 分钟 → 30 分钟封顶），线索留在队列里等；
+            一直修不好才放弃 + 告警。
+          → 以前这里跟单条级一样「重试 3 次就放弃」→ **通道坏着，
+            而每条线索 90 秒就被放弃、静默停在「待触达」**
+            （2026-12-23 实测：通道死了 9 小时，一条没发出去）。
+        · **单条级**（这个号废了 / 没作品 / 私信额度没了）
+          → 重试 3 次仍不行就放弃 —— 但**必须告警**，
+            不能让用户只看到飞书表上的「待触达」却没人告诉他为什么。
 
         ⚠ 放弃之后**不要**把计数 pop 掉 ——
         pop 掉的话下一次又从 1 开始数，这条线索就会无限重试
         （实测踩过：队列每轮 +1，永远清不掉）。
-        保留一个「已超限」的计数，让它从此不再入队。
         """
+        if is_session_level_error(reason):
+            self._block_session(reason)
+            self._defer(did)
+            return
+
         retry = self._retries.get(did, 0) + 1
         self._retries[did] = retry
         if retry > _MAX_RETRY:
             self.last_error = f"{did} 重试 {_MAX_RETRY} 次仍没跑成，放弃（即时触达）"
             log.warning(f"⚡ {self.last_error}：{reason}")
+            self._notify_given_up(did, reason)
             return
         try:
             self._queue.put_nowait(did)
@@ -555,6 +681,74 @@ class InstantTrigger:
             pass
         self.last_error = f"{did} 没跑成，稍后重试（第 {retry} 次）：{reason}"
         log.info(f"⚡ {self.last_error}")
+
+    # ---------------------------------------------------------------- 会话级退避
+
+    def _block_session(self, reason: str) -> None:
+        """通道级故障 → 全通道退避（不是每条线索各退各的）
+
+        退避阶梯：2 → 4 → 8 → 16 → 30 → 30 …分钟。
+        退避期间新线索在队列里排队等；到点自动恢复。
+        """
+        self._session_error = str(reason)[:300]
+        idx = min(self._session_blocks, len(_SESSION_BACKOFF) - 1)
+        wait = _SESSION_BACKOFF[idx]
+        self._session_blocks += 1
+        self._session_blocked_until = time.time() + wait
+        log.error(
+            f"⚡ 触达通道暂时不可用（{int(wait // 60)} 分钟后自动重试）："
+            f"{self._session_error}"
+        )
+        self._notify_session_blocked(int(wait // 60))
+
+    def _defer(self, did: str) -> None:
+        """把线索推到「退避到期再试」（留在队列里，不会丢）"""
+        due = max(self._next_at.get(did, 0.0), self._session_blocked_until)
+        self._next_at[did] = due
+        try:
+            self._queue.put_nowait(did)
+        except asyncio.QueueFull:
+            pass
+
+    def _retry_after(self, did: str) -> float:
+        """这条线索还要等多久才能再试（0 = 现在就能试）"""
+        due = self._next_at.get(did, 0.0)
+        if not due:
+            return 0.0
+        left = due - time.time()
+        if left <= 0:
+            self._next_at.pop(did, None)
+            return 0.0
+        return left
+
+    # ---------------------------------------------------------------- 告警
+
+    def _notify_session_blocked(self, wait_minutes: int) -> None:
+        """通道坏了 → 告警群喊人（30 分钟冷却防刷屏）"""
+        now = time.time()
+        if now - self._session_alert_at < 1800:
+            return
+        self._session_alert_at = now
+        try:
+            from ..notify.alerts import notify_outreach_session_blocked
+
+            asyncio.create_task(notify_outreach_session_blocked(
+                reason=self._session_error,
+                wait_minutes=wait_minutes,
+                queued=self._queue.qsize(),
+            ))
+        except Exception as e:
+            log.opt(exception=True).error(f"通道故障告警发送失败: {e}")
+
+    def _notify_given_up(self, did: str, reason: str) -> None:
+        """一条线索彻底没触达出去 → 必须告诉用户（不能只在日志里）"""
+        try:
+            from ..notify.alerts import notify_outreach_given_up
+
+            asyncio.create_task(notify_outreach_given_up(
+                display_id=did, reason=str(reason)[:200]))
+        except Exception as e:
+            log.opt(exception=True).error(f"放弃线索告警发送失败: {e}")
 
     # ================================================================
     # 限速辅助

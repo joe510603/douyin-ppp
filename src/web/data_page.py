@@ -185,7 +185,7 @@ def create_data_page(on_export_complete=None):
             result_info.text = f"查询结果: 共 {total} 条记录 (当前显示 {len(rows)} 条)"
             ui.notify(f"查询完成，共 {total} 条记录", type="positive")
         except Exception as e:
-            log.error(f"数据查询失败: {e}", exc_info=True)
+            log.opt(exception=True).error(f"数据查询失败: {e}")
             ui.notify(f"查询失败: {e}", type="negative")
 
     async def _query_video(db):
@@ -227,7 +227,7 @@ def create_data_page(on_export_complete=None):
             result_info.text = f"查询结果: 共 {total} 条记录 (当前显示 {len(rows)} 条)"
             ui.notify(f"查询完成，共 {total} 条记录", type="positive")
         except Exception as e:
-            log.error(f"视频评论查询失败: {e}", exc_info=True)
+            log.opt(exception=True).error(f"视频评论查询失败: {e}")
             ui.notify(f"查询失败: {e}", type="negative")
 
     async def _do_export():
@@ -282,7 +282,7 @@ def create_data_page(on_export_complete=None):
             else:
                 ui.notify("导出失败: 文件不存在", type="negative")
         except Exception as e:
-            log.error(f"导出失败: {e}", exc_info=True)
+            log.opt(exception=True).error(f"导出失败: {e}")
             ui.notify(f"导出失败: {e}", type="negative", timeout=5000)
 
 def _do_reset():

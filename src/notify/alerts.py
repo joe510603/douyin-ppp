@@ -357,6 +357,100 @@ async def notify_ingest_stalled(
 # 6. 触达通道卡住（队列有货，但一条都发不出去）
 # ============================================================
 
+async def notify_outreach_session_blocked(
+    reason: str = "",
+    wait_minutes: int = 0,
+    queued: int = 0,
+    at_open_id: str = "",
+) -> tuple[bool, str]:
+    """触达**通道**坏了（不是某一条线索的问题）→ 告警群橙色卡片 + @
+
+    2026-12-23 实测的故障：12:55 一次浏览器启动失败 → Playwright 实例泄漏
+    → 之后**每一条**线索都撞「Sync API inside the asyncio loop」
+    → 通道死了 **9 小时**，一条留言都没发出去，
+    而飞书表上今天的新线索全是「待触达」，**没有人知道为什么**。
+
+    这类故障必须自己喊出来（用户原话：故障必须主动告知）。
+    """
+    try:
+        notifier = _risk_notifier()
+        if notifier is None:
+            return False, "没配告警群 webhook"
+        if not at_open_id:
+            at_open_id = _at_open_id()
+        lines = [
+            "**触达通道暂时用不了**（不是某一条线索的问题，是通道/平台的问题）。",
+            "",
+            f"新线索会**先排队等着**，通道恢复后自动接着发；"
+            f"大约 **{max(1, int(wait_minutes))} 分钟**后再试一轮。",
+        ]
+        if queued:
+            lines.append("")
+            lines.append(f"当前队列里排着 **{queued}** 条线索，一条都没丢。")
+        if reason:
+            lines.append("")
+            lines.append(f"原因：`{str(reason)[:200]}`")
+        lines.append("")
+        lines.append(
+            "如果一直不好：换个网络（手机热点）往往立刻恢复；"
+            "也可以让我重启服务（会清掉卡死的浏览器线程）。"
+        )
+        card = _card(
+            "orange",
+            "⚠️ 触达通道暂时用不了，新线索在排队等它恢复",
+            lines,
+            at_open_id,
+            "触达暂停了，请看一下",
+        )
+        return await notifier.send_card(card)
+    except Exception as e:
+        log.opt(exception=True).error(f"通道故障告警发送失败: {e}")
+        return False, str(e)
+
+
+async def notify_outreach_given_up(
+    display_id: str = "",
+    reason: str = "",
+    at_open_id: str = "",
+) -> tuple[bool, str]:
+    """一条线索**彻底没触达出去** → 告警群卡片 + @
+
+    为什么不能只在日志里说一句（2026-12-23）：
+    放弃之后这条线索就停在「待触达」了 ——
+    用户在飞书表上只看到「未触达」，不知道为什么、也没人告诉他。
+    """
+    try:
+        notifier = _risk_notifier()
+        if notifier is None:
+            return False, "没配告警群 webhook"
+        if not at_open_id:
+            at_open_id = _at_open_id()
+        lines = [
+            f"有一条线索**重试 3 次都没发出去**，已经放弃即时触达。",
+            "",
+            f"抖音号：`{display_id}`",
+        ]
+        if reason:
+            lines.append("")
+            lines.append(f"原因：`{str(reason)[:200]}`")
+        lines.append("")
+        lines.append(
+            "⚠️ 它**没有丢**：还在待触达队列里（飞书表上显示「未触达」），"
+            "批量触达时会再轮到它。"
+        )
+        card = _card(
+            "orange",
+            "⚠️ 有一条线索没触达出去",
+            lines,
+            at_open_id,
+            "这条没发出去",
+        )
+        return await notifier.send_card(card)
+    except Exception as e:
+        log.opt(exception=True).error(f"放弃线索告警发送失败: {e}")
+        return False, str(e)
+
+
 async def notify_outreach_stalled(
     queued: int,
     since_last_seconds: int = 0,

@@ -1139,6 +1139,7 @@ class OutreachWorker:
             min_score=float(o.min_score if hasattr(o, "min_score") else 0),
             # 本轮临时覆盖排序方式，留空用配置里的
             sort_by=str(sort_by or o.sort_by or "recent"),
+            since=self._touch_since(),
         )
         dedupe_days = int(o.dedupe_days or 30)
 
@@ -1411,6 +1412,16 @@ class OutreachWorker:
                         #   飞书一张卡片都没发，用户完全不知情。
                         consecutive_works_fail = self._bump_works_fail()
                         summary["retry"] = summary.get("retry", 0) + 1
+                        # ⚠ 这是**通道**的问题，不是这一条线索的问题（2026-12-23）
+                        #
+                        # 以前这条线索退回 pending 之后就**离开了即时触达队列**
+                        # → 静默停在「待触达」，而通道还坏着 →
+                        # 用户看到的就是「今天的线索一条都没发出去」。
+                        #
+                        # 触发器（instant_trigger）靠这个标记判断：
+                        # 「这是会话级故障 → 全通道退避 + 这条线索放回队列等恢复」。
+                        summary["session_blocked"] = True
+                        summary["session_error"] = str(e)
                         self.log(f"  ⏭️ {e}")
                         self._set_status(lead, STATUS_PENDING, str(e))
                         self._emit(type="retry", lead=lead, error=str(e))
@@ -1731,6 +1742,19 @@ class OutreachWorker:
     # 单条线索
     # ================================================================
 
+    def _touch_since(self) -> str:
+        """本轮的「只要这个日期之后的线索」限制（空 = 不限）
+
+        ⚠ 指定了抖音号（only）时**不生效** ——
+        即时触达走的就是 ``only=[某条]``：那条线索可能早于这个日期
+        （比如它昨天被会话故障退回队列、今天才重试），
+        被日期卡住就等于「永远发不出去」。
+        """
+        if getattr(self, "_only_set", None):
+            return ""
+        return str(
+            getattr(self.cfg.outreach, "touch_since", "") or "").strip()
+
     def _promote_hot_leads(self, picked: list[dict], idx: int) -> int:
         """把「新进来的线索」换到当前这条前面（连续模式）
 
@@ -1757,6 +1781,7 @@ class OutreachWorker:
                 stores=list(o.stores or []),
                 min_score=float(getattr(o, "min_score", 0) or 0),
                 sort_by=str(o.sort_by or "recent"),
+                since=self._touch_since(),
             )
         except Exception as e:
             # ⚠ 这里不能静默：查询失败 = 插队功能整个失效，

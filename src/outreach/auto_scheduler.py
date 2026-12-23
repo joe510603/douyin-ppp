@@ -282,7 +282,7 @@ class AutoScheduler:
         except Exception as e:
             self.last_error = f"{type(e).__name__}: {e}"
             self.last_result = {}
-            log.error(f"🤖 自动触达异常: {e}", exc_info=True)
+            log.opt(exception=True).error(f"🤖 自动触达异常: {e}")
             return False
 
         self.last_run_at = datetime.now()
@@ -416,7 +416,7 @@ class AutoScheduler:
                 log.info("🤖 自动触达调度器已停止")
                 raise
             except Exception as e:
-                log.error(f"自动触达调度异常: {e}", exc_info=True)
+                log.opt(exception=True).error(f"自动触达调度异常: {e}")
                 try:
                     await asyncio.sleep(30)
                 except asyncio.CancelledError:

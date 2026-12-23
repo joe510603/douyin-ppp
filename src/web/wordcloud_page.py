@@ -132,10 +132,10 @@ def _generate_wordcloud_image(
         return img_buffer.getvalue()
 
     except ImportError as e:
-        log.error(f"缺少依赖: {e}，请安装 jieba, wordcloud, Pillow")
+        log.opt(exception=True).error(f"缺少依赖: {e}，请安装 jieba, wordcloud, Pillow")
         return None
     except Exception as e:
-        log.error(f"词云生成失败: {e}", exc_info=True)
+        log.error(f"词云生成失败: {e}")
         return None
 
 
@@ -344,7 +344,7 @@ async def _run_analysis(
             ui.notify("LLM 分析功能开发中...", type="info")
     
     except Exception as e:
-        log.error(f"分析失败: {e}", exc_info=True)
+        log.opt(exception=True).error(f"分析失败: {e}")
         ui.notify(f"分析失败: {e}", type="negative")
 
 

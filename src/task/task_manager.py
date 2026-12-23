@@ -112,7 +112,7 @@ class TaskManager:
                 log.info(f"任务 {task_id} 被取消")
                 return 0
             except Exception as e:
-                log.error(f"任务 {task_id} 失败: {e}", exc_info=True)
+                log.opt(exception=True).error(f"任务 {task_id} 失败: {e}")
                 await self._update_status(task_id, "failed", error=str(e))
                 return 0
             finally:

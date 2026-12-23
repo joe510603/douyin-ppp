@@ -127,7 +127,7 @@ def create_lead_page():
                 limit=500,
             )
         except Exception as e:
-            log.error(f"线索查询失败: {e}", exc_info=True)
+            log.opt(exception=True).error(f"线索查询失败: {e}")
             ui.notify(f"查询失败: {e}", type="negative")
             return
 
@@ -207,7 +207,7 @@ def create_lead_page():
                     await _do_query()
 
         except Exception as e:
-            log.error(f"意向扫描失败: {e}", exc_info=True)
+            log.opt(exception=True).error(f"意向扫描失败: {e}")
             scan_result.text = f"扫描失败: {e}"
             ui.notify(f"扫描失败: {e}", type="negative")
         finally:
@@ -250,7 +250,7 @@ def create_lead_page():
             ui.notify(f"已推送 {len(rows)} 条线索到飞书", type="positive")
             await _do_query()
         else:
-            log.error(f"飞书推送失败: {err}")
+            log.opt(exception=True).error(f"飞书推送失败: {err}")
             ui.notify(f"飞书推送失败: {err}", type="negative")
 
     async def _do_sync_bitable():
@@ -292,7 +292,7 @@ def create_lead_page():
         try:
             result = await sync_leads_to_bitable(leads, db=db, config=config)
         except Exception as e:
-            log.error(f"多维表格同步失败: {e}", exc_info=True)
+            log.error(f"多维表格同步失败: {e}")
             ui.notify(f"同步失败: {e}", type="negative")
             return
 
@@ -316,7 +316,7 @@ def create_lead_page():
         try:
             result = await pull_bitable_status(db=db, config=config)
         except Exception as e:
-            log.error(f"拉取飞书状态失败: {e}", exc_info=True)
+            log.opt(exception=True).error(f"拉取飞书状态失败: {e}")
             ui.notify(f"拉取失败: {e}", type="negative")
             return
 

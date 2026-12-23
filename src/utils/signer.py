@@ -76,7 +76,7 @@ def generate_signature(url_or_params: str, js_file: Optional[str] = None) -> str
         
         return str(result) if result else ""
     except Exception as e:
-        log.error(f"签名生成失败: {e}")
+        log.opt(exception=True).error(f"签名生成失败: {e}")
         return ""
 
 
@@ -125,7 +125,7 @@ def generate_a_bogus(params: str, user_agent: str = "", js_file: Optional[str] =
 
         return str(result) if result else ""
     except Exception as e:
-        log.error(f"a_bogus 生成失败: {e}", exc_info=True)
+        log.error(f"a_bogus 生成失败: {e}")
         return ""
 
 

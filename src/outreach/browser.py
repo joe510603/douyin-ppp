@@ -404,56 +404,77 @@ class Browser:
         # visible 模式例外：扫码登录时用户**就是要**看到并操作那个窗口。
         prev_front = frontmost_app() if self.window_mode != "visible" else ""
 
-        self._pw = sync_playwright().start()
-        # 用系统里装好的真浏览器（Edge / Chrome），别用 Playwright 自带的
-        # "Google Chrome for Testing"——那是非官方构建，指纹跟真人差一截，
-        # 而且它的 userAgentData.brands 里连 "Google Chrome" 这一项都没有。
-        self.channel, self.app_name = browser_identity.pick()
+        # ⚠⚠ 2026-12-23：整个启动过程必须自己收尾，**不能**靠 with 语句
+        #
+        # with 只在 ``__enter__`` **成功**时才调 ``__exit__``。
+        # 启动失败（profile 被占用、系统浏览器起不来…）→ ``__enter__`` 抛异常
+        # → ``__exit__`` 根本不执行 → **Playwright 实例泄漏**。
+        #
+        # 泄漏的后果不是费点内存，而是：
+        #   下一次在这个线程里 ``sync_playwright().start()`` 会报
+        #   「It looks like you are using Playwright Sync API inside the asyncio loop」
+        #   → **整条触达通道死到进程结束**。
+        #
+        # 实测（2026-12-23）：12:55 一次 profile 起不来 → 之后 9 小时
+        # 每条线索都撞这个错 → 一条留言都没发出去。
         try:
-            self.ctx = self._launch()
-        except Exception:
-            # 系统浏览器起不来（装在奇怪的位置、版本太老……）→ 退回自带的 Chromium。
-            # 宁可指纹弱一点，也不能整个触达跑不起来。
-            self.channel = ""
-            self.ctx = self._launch()
-            self.app_name = _chrome_app_name(self._pw)
-        self.ctx.add_init_script(_STEALTH)
-        # 静音是默认行为：触达要打开作品看评论区，抖音会直接放视频带声音。
-        self.ctx.add_init_script(_MUTE_AUDIO)
-        if self.block_media:
-            # 拦掉视频/音频请求：页面秒开，也不会有声音吵到人
-            def _route(route):
-                try:
-                    if route.request.resource_type == "media":
-                        route.abort()
-                    else:
-                        route.continue_()
-                except Exception:
+            self._pw = sync_playwright().start()
+            # 用系统里装好的真浏览器（Edge / Chrome），别用 Playwright 自带的
+            # "Google Chrome for Testing"——那是非官方构建，指纹跟真人差一截，
+            # 而且它的 userAgentData.brands 里连 "Google Chrome" 这一项都没有。
+            self.channel, self.app_name = browser_identity.pick()
+            try:
+                self.ctx = self._launch()
+            except Exception:
+                # 系统浏览器起不来（装在奇怪的位置、版本太老……）→ 退回自带的 Chromium。
+                # 宁可指纹弱一点，也不能整个触达跑不起来。
+                self.channel = ""
+                self.ctx = self._launch()
+                self.app_name = _chrome_app_name(self._pw)
+            self.ctx.add_init_script(_STEALTH)
+            # 静音是默认行为：触达要打开作品看评论区，抖音会直接放视频带声音。
+            self.ctx.add_init_script(_MUTE_AUDIO)
+            if self.block_media:
+                # 拦掉视频/音频请求：页面秒开，也不会有声音吵到人
+                def _route(route):
                     try:
-                        route.continue_()
+                        if route.request.resource_type == "media":
+                            route.abort()
+                        else:
+                            route.continue_()
                     except Exception:
-                        pass
-            self.ctx.route("**/*", _route)
-        self.page = self.ctx.pages[0] if self.ctx.pages else self.ctx.new_page()
-        self.page.set_default_timeout(20000)
+                        try:
+                            route.continue_()
+                        except Exception:
+                            pass
+                self.ctx.route("**/*", _route)
+            self.page = self.ctx.pages[0] if self.ctx.pages else self.ctx.new_page()
+            self.page.set_default_timeout(20000)
 
-        # ---- 摆窗口 ----
-        if self.window_mode == "offscreen":
-            # 启动参数 --window-position 在 macOS 上经常不生效
-            # （持久化 profile 会记住上次窗口位置），
-            # 所以启动完再主动用 CDP 挪一次——这个是实测可靠的。
-            move_offscreen(self.ctx, self.page)
-        elif self.window_mode == "background":
-            # 摆在屏幕右侧：看得见，但在后面自己跑
-            place_in_background(self.ctx, self.page)
+            # ---- 摆窗口 ----
+            if self.window_mode == "offscreen":
+                # 启动参数 --window-position 在 macOS 上经常不生效
+                # （持久化 profile 会记住上次窗口位置），
+                # 所以启动完再主动用 CDP 挪一次——这个是实测可靠的。
+                move_offscreen(self.ctx, self.page)
+            elif self.window_mode == "background":
+                # 摆在屏幕右侧：看得见，但在后面自己跑
+                place_in_background(self.ctx, self.page)
 
-        # ---- 把前台还给用户 ----
-        # 窗口藏起来或者摆在旁边都还不够：焦点不还回去的话，
-        # 用户切回自己的窗口继续干活，打的字会全进了这个浏览器里。
-        if prev_front and prev_front != self.app_name:
-            set_user_app(prev_front)
-            activate_app(prev_front)
-        return self.ctx, self.page
+            # ---- 把前台还给用户 ----
+            # 窗口藏起来或者摆在旁边都还不够：焦点不还回去的话，
+            # 用户切回自己的窗口继续干活，打的字会全进了这个浏览器里。
+            if prev_front and prev_front != self.app_name:
+                set_user_app(prev_front)
+                activate_app(prev_front)
+            return self.ctx, self.page
+        except BaseException:
+            # 自己收尾（见上面的说明）：不留 Playwright 实例泄漏
+            try:
+                self.__exit__(None, None, None)
+            except Exception:
+                pass
+            raise
 
     def __exit__(self, *exc: Any) -> None:
         try:

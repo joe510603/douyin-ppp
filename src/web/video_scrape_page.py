@@ -238,7 +238,7 @@ def create_video_scrape_page(task_manager):
                 task_list_ui.refresh()
 
             except Exception as e:
-                log.error(f"创建任务失败: {e}", exc_info=True)
+                log.opt(exception=True).error(f"创建任务失败: {e}")
                 ui.notify(f"创建失败: {e}", type="negative")
 
         with ui.row().classes("q-mt-md gap-sm"):

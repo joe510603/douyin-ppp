@@ -319,6 +319,7 @@ class OutreachStore:
         stores: Optional[list[str]] = None,
         min_score: float = 0.0,
         sort_by: str = "recent",
+        since: str = "",
     ) -> list[dict]:
         """取待触达的线索
 
@@ -361,6 +362,20 @@ class OutreachStore:
         if min_score:
             sql.append(" AND intent_score >= ?")
             params.append(float(min_score))
+
+        # ⚠ 「只要这个日期之后的线索」（2026-12-23 加）
+        #
+        # 用来把批量触达的范围**卡死**在用户批的那一段里：
+        # 用户批的是「只发近 3 天的」，那 212 条更老的线索
+        # 就**不该**被这一轮带走。
+        #
+        # 用 created_at（首次抓到的时间）而不是 last_hit_at：
+        # last_hit_at 是「最后一次在直播间被看到」，
+        # 一条 10 月的老线索昨天又被提到过 → 用它会把老线索捞回来。
+        since = str(since or "").strip()
+        if since:
+            sql.append(" AND created_at >= ?")
+            params.append(since)
 
         # ⚠ 私信通道临时不可用时（额度用完 / 平台限流），那条线索会退回 pending。
         #

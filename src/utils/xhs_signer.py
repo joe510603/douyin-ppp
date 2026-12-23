@@ -102,7 +102,7 @@ class XhsSigner:
                 "X-B3-Traceid": headers.get("x-b3-traceid", ""),
             }
         except Exception as e:
-            log.error(f"xhshow 签名失败: {e}", exc_info=True)
+            log.opt(exception=True).error(f"xhshow 签名失败: {e}")
             return self._fallback_sign()
 
     def _fallback_sign(self) -> dict:

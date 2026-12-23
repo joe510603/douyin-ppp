@@ -311,7 +311,7 @@ async def detection_loop():
         except asyncio.CancelledError:
             break
         except Exception as e:
-            log.error(f"检测循环异常: {e}", exc_info=True)
+            log.opt(exception=True).error(f"检测循环异常: {e}")
             await asyncio.sleep(30)
 
 
@@ -1297,6 +1297,15 @@ async def outreach_stall_watchdog_loop():
                 "last_lead": str(st.get("last_lead") or ""),
                 "last_error": str(st.get("last_error") or ""),
                 "stuck_leads": stuck,
+                # ---- 会话级故障（2026-12-23）----
+                #
+                # 通道坏了（浏览器起不来 / 平台降级 / 实例泄漏）时，
+                # 队列可能是空的（线索都被退回 pending 了）→ 看门狗的
+                # 「队列有货 + 一段时间没发出去」判据**判不出来**。
+                # 这个字段让独立健康检查能看见「通道在退避中」，
+                # 并据此重启服务（重启能清掉泄漏的浏览器实例）。
+                "session_error": str(st.get("session_error") or ""),
+                "session_blocked_seconds": int(st.get("session_blocked_seconds") or 0),
             })
 
             if not stalled:

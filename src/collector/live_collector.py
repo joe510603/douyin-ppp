@@ -472,7 +472,7 @@ class LiveCollector:
                         app.run_forever(ping_interval=20, ping_timeout=10)
                     except Exception as e:
                         nonlocal ws_thread_exception
-                        log.error(f"[WS-THREAD] 运行异常: {e}")
+                        log.opt(exception=True).error(f"[WS-THREAD] 运行异常: {e}")
                         ws_thread_exception = e
                     finally:
                         shutdown_event.set()
@@ -568,7 +568,7 @@ class LiveCollector:
                             raw_msg, room_id, _send_ack_from_thread
                         )
                     except Exception as e:
-                        log.error(f"处理消息异常: {e}", exc_info=True)
+                        log.error(f"处理消息异常: {e}")
 
                     # 让出事件循环，确保 Monitor 任务有机会运行
                     await asyncio.sleep(0)
@@ -626,7 +626,7 @@ class LiveCollector:
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                log.error(f"WebSocket 异常: {e}")
+                log.opt(exception=True).error(f"WebSocket 异常: {e}")
                 self._notify_status(False, f"连接错误: {e}")
 
                 # 如果是签名无效错误，清除 URL 并禁用签名服务以便使用 Playwright
@@ -994,7 +994,7 @@ class LiveCollector:
             return ws_url
                 
         except Exception as e:
-            log.error(f"使用签名服务失败: {e}", exc_info=True)
+            log.error(f"使用签名服务失败: {e}")
             return None
 
     async def _fetch_webcast_detail(self, room_id: str, cookie: str = "", user_unique_id: str = "") -> dict | None:
@@ -1153,7 +1153,7 @@ class LiveCollector:
             }
 
         except Exception as e:
-            log.error(f"获取 webcast detail 失败: {e}", exc_info=True)
+            log.opt(exception=True).error(f"获取 webcast detail 失败: {e}")
             return None
 
     async def _fetch_room_id_from_live_page(self, room_id_or_web_rid: str, cookie: str = "") -> str | None:
@@ -1476,7 +1476,7 @@ class LiveCollector:
                                         break
 
                     except Exception as e:
-                        log.error(f"Playwright 访问页面失败: {e}")
+                        log.opt(exception=True).error(f"Playwright 访问页面失败: {e}")
                     finally:
                         page.close()
                         context.close()
@@ -1574,7 +1574,7 @@ class LiveCollector:
                 await self._process_message(method, payload_data, room_id)
                 
         except Exception as e:
-            log.error(f"处理消息失败: {e}", exc_info=True)
+            log.error(f"处理消息失败: {e}")
             # 回退到旧的解析方式
             messages = _parse_push_frame(raw_data)
             for msg_type_code, payload in messages:
