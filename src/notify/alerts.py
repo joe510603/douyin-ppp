@@ -357,6 +357,51 @@ async def notify_ingest_stalled(
 # 6. 触达通道卡住（队列有货，但一条都发不出去）
 # ============================================================
 
+async def notify_outreach_batch_stalled(
+    stuck_minutes: int = 0,
+    current: str = "",
+    at_open_id: str = "",
+) -> tuple[bool, str]:
+    """**批量触达**这一轮卡住了 → 告警群红色卡片 + @
+
+    2026-12-23 实测：22:08 有一条线索的浏览器请求不返回 →
+    批量那一轮是**串行**的 → 整轮停在那条上不动 →
+    **3.5 小时一条都没发出去**，而两个已有的判据都看不出来
+    （那一轮压根没跑完；即时通道又被「已有触达任务在跑」一直刷新时间戳）。
+    """
+    try:
+        notifier = _risk_notifier()
+        if notifier is None:
+            return False, "没配告警群 webhook"
+        if not at_open_id:
+            at_open_id = _at_open_id()
+        lines = [
+            f"**批量触达卡住了**：这一轮已经 **{max(1, int(stuck_minutes))} 分钟**"
+            "没有进展，一条都没发出去。",
+            "",
+            "⚠️ 批量那一轮是**串行**的 —— 有一条线索卡住，整轮就停在那儿。",
+        ]
+        if current:
+            lines.append("")
+            lines.append(f"卡在：`{current}`")
+        lines.append("")
+        lines.append(
+            "独立健康检查会**重启服务**（重启能杀掉卡死的浏览器线程），"
+            "卡住的线索会自动退回队列（没丢）。"
+        )
+        card = _card(
+            "red",
+            "🚨 批量触达卡住了：一轮卡住，整批都不动了",
+            lines,
+            at_open_id,
+            "批量停了，请看一下",
+        )
+        return await notifier.send_card(card)
+    except Exception as e:
+        log.opt(exception=True).error(f"批量触达卡住告警发送失败: {e}")
+        return False, str(e)
+
+
 async def notify_outreach_session_blocked(
     reason: str = "",
     wait_minutes: int = 0,

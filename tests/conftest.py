@@ -82,8 +82,34 @@ def _isolate_bitable(monkeypatch):
     real.notify.webhook_url = ""
     real.notify.secret = ""
     real.notify.lark_im_enabled = False
+
+    # ---- 生产业务开关也不许漏进测试（2026-12-24）----
+    #
+    # 实测踩过：临时把 ``touch_since`` 设成 '2026-12-20' 去跑批量触达，
+    # 结果**12 个测试集体挂了** —— 测试里造的线索 ``created_at``
+    # 是空字符串 / 老日期，被「只处理这个日期之后的线索」筛掉了
+    # → 队列空 → 断言全崩。
+    #
+    # 教训：**测试绝不能依赖生产配置里的业务开关**。
+    # 上面已经在关对外通道了，业务开关同理 ——
+    # 否则「临时改一次生产配置」就能把整个测试集搞红，
+    # 而且改回来之前谁也不知道是哪儿坏了。
+    old_outreach = {
+        "touch_since": real.outreach.touch_since,
+        "auto_mode": real.outreach.auto_mode,
+    }
+    # ⚠ 单例**和**副本都要改：
+    #   副本（cfg）是在改单例**之前**拷的 → 副本里还带着旧值；
+    #   而测试里 `from src.config import get_config` 是**在函数体内**import 的
+    #   → 拿到的是 conftest 换上去的那个 `lambda: cfg` → 也就是副本。
+    #   只改单例的话，函数体内 import 的测试照样会读到生产值（实测踩过）。
+    for _cfg in (cfg, real):
+        _cfg.outreach.touch_since = ""
+        _cfg.outreach.auto_mode = False
     try:
         yield
     finally:
+        for k, v in old_outreach.items():
+            setattr(real.outreach, k, v)
         for k, v in old.items():
             setattr(real.notify, k, v)

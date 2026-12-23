@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 import uuid
 from datetime import datetime
 from typing import Callable, Optional
@@ -52,6 +53,15 @@ class OutreachRunner:
         self._events: list[dict] = []
         # 本轮进度：总数 / 已处理 / 当前在处理第几条
         self._progress: dict = {}
+        # ⚠ 2026-12-23：这一轮**最后一次有动静**的时间。
+        #
+        # 为什么要有它：批量触达的一轮是**串行**的，
+        # 某条线索的浏览器请求不返回 → 整轮就停在那儿不动了
+        # （实测 22:08 挂到 02:0x，3.5 小时一条没发）。
+        # 而「距上次跑完」这种指标看不出来（那一轮压根没跑完），
+        # 所以要单独记「距上次**有进展**多久」——
+        # 卡住时它会一直涨，看门狗据此判定「批量卡住了」→ 重启服务。
+        self._last_progress_at: float = 0.0
         self._lock = threading.Lock()
         # 撞验证码时 worker 会停下等人工验证。
         # 网页上点「我验证好了，继续」→ resume() → worker 那边醒过来接着跑。
@@ -74,6 +84,29 @@ class OutreachRunner:
     @property
     def last_result(self) -> dict:
         return dict(self._last_result)
+
+    def progress_snapshot(self) -> dict:
+        """这一轮跑到哪了（给看门狗 / 独立健康检查看）
+
+        2026-12-23 加的原因：批量触达的一轮是**串行**的，
+        某条线索的浏览器请求不返回 → 整轮停在那儿不动，
+        而「距上次跑完」这种指标**看不出来**（那一轮压根没跑完）。
+        ``since_progress_seconds`` 就是「距上次有动静多久」——
+        卡住时它一直涨。
+        """
+        with self._lock:
+            prog = dict(self._progress or {})
+        since = 0.0
+        if self._last_progress_at:
+            since = max(0.0, time.time() - self._last_progress_at)
+        return {
+            "running": bool(self._running),
+            "since_progress_seconds": int(since),
+            "current": str(prog.get("current") or ""),
+            "index": int(prog.get("index") or 0),
+            "total": int(prog.get("total") or 0),
+            "done": int(prog.get("done") or 0),
+        }
 
     # ================================================================
     # 撞验证码：等人工验证
@@ -465,6 +498,9 @@ class OutreachRunner:
                     "sent": 0, "failed": 0, "skipped": 0, "cooldown": vleft}
 
         self._running = True
+        # 新一轮开始 → 「距上次有进展」从这一刻重新算。
+        # 不重置的话会拿上一轮的旧时间戳算 → 新一轮刚起来就被判「已经卡了很久」。
+        self._last_progress_at = time.time()
         self._logs = []
         # 新一轮开始：清掉上一轮的停手横幅
         self._risk_stop = {}
@@ -529,6 +565,11 @@ class OutreachRunner:
     def _on_event(self, event: dict) -> None:
         """worker 的事件回调（在线程里触发）"""
         t = event.get("type")
+        # 任何事件都算「有进展」（见 _last_progress_at 的说明）
+        try:
+            self._last_progress_at = time.time()
+        except Exception:
+            pass
         # 结构化事件流：网页控制台靠它显示「每条线索的处理详情」
         lead = event.get("lead") or {}
         item = {

@@ -1181,6 +1181,7 @@ def _judge_outreach_stalled(
     in_progress_seconds: int = 0,
     waiting_human: bool = False,
     stall_minutes: int = 30,
+    batch_progressing: bool = False,
 ) -> bool:
     """判「触达通道卡住了」—— 纯函数，可单测
 
@@ -1198,8 +1199,15 @@ def _judge_outreach_stalled(
     ⚠ 从来没跑完过（刚启动、队列刚有货）→ 不算卡住。
 
     ⚠ 正在等人工验证（抖音要求本人操作，用户在扫码）→ **不算卡死**。
+
+    ⚠ 批量触达正在**有进展**（2026-12-23 加）：
+      批量和即时共用同一个浏览器 → 批量在跑的时候即时触达只能排队，
+      这是**正常**的（不是卡死）→ 不算卡住。
+      （真卡住的情况由 ``_judge_batch_stalled`` 负责判。）
     """
     if waiting_human:
+        return False
+    if batch_progressing:
         return False
     if queued <= 0:
         return False
@@ -1209,6 +1217,101 @@ def _judge_outreach_stalled(
     if in_progress_seconds >= limit:
         return True
     return False
+
+
+def _judge_batch_stalled(
+    batch_running: bool,
+    since_progress_seconds: int = 0,
+    waiting_human: bool = False,
+    stall_minutes: int = 30,
+) -> bool:
+    """判「批量触达这一轮卡住了」—— 纯函数，可单测
+
+    为什么要有这个（2026-12-23 实测）
+    ------------------------------
+    批量触达的一轮是**串行**的：某条线索的浏览器请求不返回 →
+    整轮就停在那条上不动了（实测 22:08 挂到 02:0x，**3.5 小时一条没发**）。
+
+    而已有的两个判据都看不出来：
+      · 「距上次**跑完**」—— 那一轮压根没跑完，这个值永远是旧的
+      · 即时触达的「跑完了」时间戳 —— 被「已有触达任务在跑」一直刷新
+        （每 30 秒试一次，每次都算「跑完了」）→ 永远判不出卡死
+
+    判据：
+      · 有一轮在跑（batch_running）
+      · 且「距上次**有进展**」超过阈值
+      · 且不是在等人工扫码（waiting_human）
+    """
+    if waiting_human:
+        return False
+    if not batch_running:
+        return False
+    limit = max(1, int(stall_minutes)) * 60
+    return int(since_progress_seconds or 0) >= limit
+
+
+def _compute_outreach_health(
+    *,
+    queued: int,
+    since_success: int,
+    in_progress: int,
+    waiting_human: bool,
+    stall_minutes: int,
+    batch_running: bool,
+    batch_since_progress: int,
+    batch_current: str = "",
+    running: bool = False,
+    in_progress_lead: str = "",
+    last_lead: str = "",
+    last_error: str = "",
+    stuck_leads: int = 0,
+    session_error: str = "",
+    session_blocked_seconds: int = 0,
+) -> dict:
+    """把触达通道的状态算成一个字典 —— 纯函数，可单测
+
+    ⚠ 为什么要抽出来（2026-12-23）：
+    之前「批量卡住」和「通道卡住」两个判据是**分两处**算的，
+    而且 ``_judge_outreach_stalled`` 要用 ``batch_stalled`` 做豁免 ——
+    一旦有人把两行的顺序调换（或加日志时插错位置），
+    看门狗循环就会抛 NameError → **整个循环静默死掉**，
+    页面上的「触达停滞检测」从此再也不工作。
+    抽成一个函数 → 只算一次、只算对一次、可被单测覆盖。
+    """
+    batch_stalled = _judge_batch_stalled(
+        batch_running, batch_since_progress, waiting_human, stall_minutes
+    )
+    stalled = _judge_outreach_stalled(
+        queued, since_success, in_progress, waiting_human, stall_minutes,
+        batch_progressing=(batch_running and not batch_stalled),
+    )
+    return {
+        "ts": int(time.time()),
+        "queued": queued,
+        "since_last_success_seconds": since_success,
+        "in_progress_seconds": in_progress,
+        "in_progress": str(in_progress_lead or ""),
+        "waiting_human": waiting_human,
+        "stalled": stalled,
+        "running": running,
+        "last_lead": str(last_lead or ""),
+        "last_error": str(last_error or ""),
+        "stuck_leads": stuck_leads,
+        # ---- 会话级故障（2026-12-23）----
+        #
+        # 通道坏了（浏览器起不来 / 平台降级 / 实例泄漏）时，
+        # 队列可能是空的（线索都被退回 pending 了）→ 看门狗的
+        # 「队列有货 + 一段时间没发出去」判据**判不出来**。
+        # 这个字段让独立健康检查能看见「通道在退避中」，
+        # 并据此重启服务（重启能清掉泄漏的浏览器实例）。
+        "session_error": str(session_error or ""),
+        "session_blocked_seconds": int(session_blocked_seconds or 0),
+        # ---- 批量触达这一轮的进展（2026-12-23）----
+        "batch_running": batch_running,
+        "batch_since_progress_seconds": batch_since_progress,
+        "batch_current": str(batch_current or ""),
+        "batch_stalled": batch_stalled,
+    }
 
 
 async def outreach_stall_watchdog_loop():
@@ -1241,6 +1344,8 @@ async def outreach_stall_watchdog_loop():
 
     await asyncio.sleep(240)          # 启动后先缓一会儿
     last_alert_at = 0.0
+    # 批量触达卡住的告警单独一份冷却（别和即时通道的互相压制）
+    last_batch_alert_at = 0.0
     while True:
         try:
             cfg = get_config()
@@ -1258,12 +1363,23 @@ async def outreach_stall_watchdog_loop():
             in_progress = int(st.get("in_progress_seconds") or 0)
             # 正在等人工验证（抖音要本人操作）→ 不算卡死
             waiting_human = False
+            batch_running = False
+            batch_since_progress = 0
+            batch_current = ""
             try:
                 from src.outreach.runner import get_outreach_runner
 
-                waiting_human = bool(get_outreach_runner().waiting_human)
+                runner_obj = get_outreach_runner()
+                waiting_human = bool(runner_obj.waiting_human)
+                # 批量触达这一轮的进展（2026-12-23 加）
+                snap = runner_obj.progress_snapshot()
+                batch_running = bool(snap.get("running"))
+                batch_since_progress = int(snap.get("since_progress_seconds") or 0)
+                batch_current = str(snap.get("current") or "")
             except Exception:
-                waiting_human = False
+                batch_running = False
+                batch_since_progress = 0
+                batch_current = ""
             stall_min = int(getattr(cfg.notify, "alert_outreach_stalled_minutes", 30) or 30)
             # 阈值必须比「等人扫码」的时长大，否则会把合法的等待误报成卡死
             try:
@@ -1282,31 +1398,51 @@ async def outreach_stall_watchdog_loop():
             # 这次故障里，应用内部的看门狗全都没报（它们盯的是采集侧），
             # 而「端口通着」也不代表触达通道是活的。
             # 独立的 job 读这个文件，就能在应用自己瞎了的时候喊人。
-            stalled = _judge_outreach_stalled(
-                queued, since_success, in_progress, waiting_human, stall_min
+            #
+            # ⚠ 两个判据在 ``_compute_outreach_health`` 里**一起算**
+            #   （别在这儿拆开算 —— 顺序错一次 NameError 就让整个循环死掉）。
+            health = _compute_outreach_health(
+                queued=queued,
+                since_success=since_success,
+                in_progress=in_progress,
+                waiting_human=waiting_human,
+                stall_minutes=stall_min,
+                batch_running=batch_running,
+                batch_since_progress=batch_since_progress,
+                batch_current=batch_current,
+                running=bool(st.get("running")),
+                in_progress_lead=str(st.get("in_progress") or ""),
+                last_lead=str(st.get("last_lead") or ""),
+                last_error=str(st.get("last_error") or ""),
+                stuck_leads=stuck,
+                session_error=str(st.get("session_error") or ""),
+                session_blocked_seconds=int(st.get("session_blocked_seconds") or 0),
             )
-            _write_outreach_health({
-                "ts": int(time.time()),
-                "queued": queued,
-                "since_last_success_seconds": since_success,
-                "in_progress_seconds": in_progress,
-                "in_progress": str(st.get("in_progress") or ""),
-                "waiting_human": waiting_human,
-                "stalled": stalled,
-                "running": bool(st.get("running")),
-                "last_lead": str(st.get("last_lead") or ""),
-                "last_error": str(st.get("last_error") or ""),
-                "stuck_leads": stuck,
-                # ---- 会话级故障（2026-12-23）----
-                #
-                # 通道坏了（浏览器起不来 / 平台降级 / 实例泄漏）时，
-                # 队列可能是空的（线索都被退回 pending 了）→ 看门狗的
-                # 「队列有货 + 一段时间没发出去」判据**判不出来**。
-                # 这个字段让独立健康检查能看见「通道在退避中」，
-                # 并据此重启服务（重启能清掉泄漏的浏览器实例）。
-                "session_error": str(st.get("session_error") or ""),
-                "session_blocked_seconds": int(st.get("session_blocked_seconds") or 0),
-            })
+            _write_outreach_health(health)
+            batch_stalled = bool(health["batch_stalled"])
+            stalled = bool(health["stalled"])
+
+            if batch_stalled:
+                # 批量这一轮卡住了 → 告警（独立健康检查会据此重启服务）
+                if time.time() - last_batch_alert_at >= 1800:
+                    last_batch_alert_at = time.time()
+                    log.error(
+                        f"🚨 批量触达卡住：这一轮已经 {batch_since_progress // 60} "
+                        f"分钟没有进展（卡在：{batch_current or '（未知）'}）"
+                    )
+                    try:
+                        from src.notify.alerts import notify_outreach_batch_stalled
+
+                        ok, err = await notify_outreach_batch_stalled(
+                            stuck_minutes=batch_since_progress // 60,
+                            current=batch_current,
+                        )
+                        if ok:
+                            log.error("🚨 已发飞书告警：批量触达卡住")
+                        else:
+                            log.error(f"🚨 批量触达卡住告警发送失败: {err}")
+                    except Exception as e:
+                        log.opt(exception=True).error(f"批量触达卡住告警异常: {e}")
 
             if not stalled:
                 continue
