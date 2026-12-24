@@ -777,6 +777,29 @@ class OutreachStore:
         """今天发了几条私信（额度判定用）"""
         return self.sent_today(channel="dm")
 
+    def dm_wait_display_ids_today(self) -> set[str]:
+        """今天因为「私信发不出去」退回来的线索（抖音号集合）
+
+        用来在**挑线索**这一步就跳过它们（2026-12-24）：
+        私信额度用完时，这些线索这轮根本没法触达
+        （没作品 + 额度用完 = 没有任何动作能发出去），
+        挑进来只会白花时间开主页搜人 → 最后再退回队列。
+
+        实测：6 小时内产生了 240 条这样的 dm_wait 记录 ——
+        每一轮都在重做这些注定失败的动作（还加重风控）。
+
+        它们**不会丢**：还在 pending 里，额度恢复后自然被挑中。
+        """
+        try:
+            rows = self._conn.execute(
+                "SELECT DISTINCT display_id FROM outreach_records "
+                "WHERE channel='dm' AND status='dm_wait' "
+                "AND created_at >= date('now','localtime')"
+            ).fetchall()
+        except Exception:
+            return set()
+        return {str(r[0]) for r in rows if str(r[0] or "").strip()}
+
     def recent_touches(self, limit: int = 100) -> list[dict]:
         rows = self._conn.execute(
             "SELECT * FROM outreach_records ORDER BY created_at DESC LIMIT ?", [limit]

@@ -1151,9 +1151,36 @@ class OutreachWorker:
 
         picked: list[dict] = []
         skipped = 0
+        skipped_no_dm = 0
+        # 私信额度还剩多少（决定「私信发不出去」的线索这轮能不能碰）
+        try:
+            dm_left = self._dm_quota_left()
+        except Exception:
+            dm_left = 0
+        # 今天已经因为「私信发不出去」退回过的线索（**今天的事实**，不是历史标记）
+        try:
+            dm_wait_today = self.st.dm_wait_display_ids_today()
+        except Exception:
+            dm_wait_today = set()
         for ld in leads:
             if self.st.recent_touch_days(ld["display_id"], dedupe_days):
                 skipped += 1
+                continue
+            # ⚠ 私信额度用完 + 这条今天已经因此退回过 → 这轮**没法触达**（2026-12-24）
+            #
+            # 以前照样把它挑进来 → 每条都要开主页、搜人、翻作品 →
+            # 最后发现「私信额度用完」再退回队列 → **纯浪费**。
+            # 实测：6 小时内产生了 240 条这样的 dm_wait 记录，
+            # 每一轮都在重做这些注定失败的动作（还加重风控）。
+            #
+            # ⚠ 只在**批量**这一路生效：即时触达走 ``only=[某条]``，
+            #   那条是用户/系统当下要处理的人，不能因为「额度用完」就当没看见
+            #   （而且那样会让即时触达误判成「跑偏」）。
+            #
+            # 它们**不会丢**：还在 pending 里，额度恢复后自然被挑中。
+            if (not only) and dm_left <= 0 \
+                    and str(ld.get("display_id") or "") in dm_wait_today:
+                skipped_no_dm += 1
                 continue
             picked.append(ld)
             if len(picked) >= per_run:
@@ -1167,7 +1194,9 @@ class OutreachWorker:
         limit_txt = "不限" if daily_limit <= 0 else str(daily_limit)
         self.log(
             f"   待触达 {len(leads)} 条 → 本次挑 {len(picked)} 条"
-            f"（跳过 {skipped} 条：{dedupe_days} 天内已触达）；"
+            f"（跳过 {skipped} 条：{dedupe_days} 天内已触达"
+            + (f"；{skipped_no_dm} 条私信额度用完，等额度恢复" if skipped_no_dm else "")
+            + "）；"
             f"今日已发 {sent_today}/{limit_txt}"
         )
         self._emit(type="start", total=len(picked), dry_run=dry)
