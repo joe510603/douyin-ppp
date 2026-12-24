@@ -391,6 +391,10 @@ class Douyin:
         self._lead = ""
         self._rescued = False
         self._step_watchdog: threading.Thread | None = None
+        # 停看门狗的信号（每个实例一个）——
+        # 旧实例的看门狗必须能停，否则它们会一直报陈旧卡死，
+        # 还会杀掉新实例正在用的浏览器（救援是按 profile 杀进程的）。
+        self._watchdog_stop = threading.Event()
         # ---- 「现在是在等，不是在跑」----
         #
         # ⚠⚠ 2026-12-24 实测踩到：看门狗分不清「这一步卡住了」和
@@ -419,9 +423,12 @@ class Douyin:
 
     def _start_step_watchdog(self) -> None:
         def _watch() -> None:
-            while True:
+            while not self._watchdog_stop.is_set():
                 try:
-                    time.sleep(15)
+                    # 用 Event.wait 而不是 time.sleep：
+                    #   停看门狗时能**立刻**醒过来，不用干等最多 15 秒。
+                    if self._watchdog_stop.wait(15):
+                        return
                     self._check_stall(time.time())
                 except Exception:
                     return
@@ -432,6 +439,36 @@ class Douyin:
             self._step_watchdog.start()
         except Exception:
             self._step_watchdog = None
+
+    def stop_watchdog(self) -> None:
+        """停掉这个实例的看门狗线程
+
+        ⚠⚠ 为什么必须有（2026-12-24 生产实测）：
+          每轮触达都新建一个 Douyin 实例 → 每个实例起一个看门狗线程。
+          而看门狗线程是 **daemon 且永不退出** → 旧实例的看门狗会一直活着。
+
+          后果实测（修复救援阈值之后才暴露，救援能触发才有这个问题）：
+          · 4 个旧实例的看门狗**同时**在报陈旧卡死
+            （elapsed 3156 秒 / 3818 秒…，线索却是几小时前的）
+          · 更危险：旧实例的看门狗会**杀掉新实例正在用的浏览器** ——
+            救援是按 profile 杀进程的，不区分新旧实例！
+
+          所以：实例用完必须把看门狗停掉。
+        """
+        try:
+            self._watchdog_stop.set()
+        except Exception:
+            pass
+        try:
+            th = self._step_watchdog
+            if th is not None and th.is_alive():
+                th.join(timeout=2.0)
+        except Exception:
+            pass
+        try:
+            self._step_watchdog = None
+        except Exception:
+            pass
 
     def _check_stall(self, now: float) -> None:
         """看门狗的**判定**（抽成独立方法，好单测）
@@ -562,6 +599,16 @@ class Douyin:
         ⚠ 只杀**我们自己的**触达浏览器（命令行里带本 profile 的），
           不碰用户自己开的浏览器。
         """
+        # ⚠⚠ 已经停掉的实例**不许再救援**（2026-12-24）
+        #
+        #   救援是按 profile 杀进程的，**不区分新旧实例** →
+        #   一个已经结束的旧实例（它的看门狗本来就不该再跑）
+        #   如果还在救援，会把**新实例正在用的浏览器**杀掉。
+        try:
+            if self._watchdog_stop.is_set():
+                return
+        except Exception:
+            pass
         self._rescued = True
         try:
             from .browser import kill_browser_processes

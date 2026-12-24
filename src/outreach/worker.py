@@ -1785,6 +1785,21 @@ class OutreachWorker:
             # 实测（2026-11-13）：有 3 条卡在 searching/found 里出不来。
             self._release_current_lead()
             self._page = None
+            # ⚠⚠ 必须停掉这个实例的看门狗（2026-12-24 生产实测）
+            #
+            #   看门狗线程是 daemon 且**永不退出** → 每轮触达新建一个 Douyin
+            #   实例，就多一个永生的看门狗。
+            #   后果实测（救援阈值修好之后才暴露）：
+            #   · 4 个旧实例的看门狗**同时**报陈旧卡死
+            #     （elapsed 3156 秒 / 3818 秒，线索却是几小时前的）
+            #   · 更危险：旧实例的看门狗会**杀掉新实例正在用的浏览器**
+            #     —— 救援是按 profile 杀进程的，不区分新旧实例！
+            dy = getattr(self, "_dy", None)
+            if dy is not None:
+                try:
+                    dy.stop_watchdog()
+                except Exception:
+                    pass
             self._dy = None
             # 飞书状态是后台线程写的 → 收尾时等它排空，
             # 别让「已留言」这种关键状态丢在半路（多机同步要靠它）
