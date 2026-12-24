@@ -565,6 +565,20 @@ class DBStorage:
         # → 走 else 分支 → 读 car_model → 炸。
         # 危害是「越活跃的人越容易被丢掉更新」——他说了更多话，
         # 线索却因为第一次判定分高而不再更新热度，排序时被压到队尾。
+        #
+        # ⚠⚠ 2026-12-24 修：``last_hit_at`` 不能**倒退**。
+        #
+        #   它是「这个人最后一次在直播间被看到的时间」，语义上**只该前进**。
+        #   原来这里无条件用传入值覆盖：合并一条**老**线索时
+        #   （比如 12-04 见过的人，12-22 又出现 → 新记录带着旧的 last_hit_at），
+        #   会把库里较新的时间**覆盖成更早的**。
+        #
+        #   后果很具体（生产实测 325 条中招）：``last_hit_at`` 早于 ``created_at`` →
+        #   触达排序（按 last_hit_at 倒序「最近优先」）把它们压到**队尾** →
+        #   每轮名额都被前面的占满 → 这些线索**从来没被处理过**
+        #   （实测 6 条有作品、能留言的真客户线索一直排在 #7~#12，从没轮到）。
+        #
+        #   修法：取两者**较新**的（MAX）。字符串格式统一过，直接比大小是安全的。
         existing = await self._db.execute(
             "SELECT id, intent_level, intent_score, intent_reason, car_model, "
             "contact_type, contact_value, "
@@ -659,7 +673,8 @@ class DBStorage:
                 intent_level = ?, intent_score = ?, intent_reason = ?, car_model = ?,
                 contact_type = ?, contact_value = ?,
                 evidence = ?, evidence_count = ?, comment_count = ?,
-                last_hit_at = COALESCE(NULLIF(?, ''), last_hit_at),
+                last_hit_at = MAX(COALESCE(NULLIF(?, ''), ''),
+                                  COALESCE(NULLIF(last_hit_at, ''), '')),
                 updated_at = ?
             WHERE lead_key = ?""",
             [

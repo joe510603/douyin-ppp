@@ -409,14 +409,28 @@ class OutreachStore:
         if sort_by == "intent":
             sql.append(" ORDER BY intent_score DESC, id DESC")
         else:
-            # last_hit_at 为空的老数据（回填失败的那些）排到最后，
-            # 用 created_at 兜底比较——格式统一过，字符串比较是安全的。
+            # ⚠ 排序键必须取 last_hit_at 与 created_at 的**较新者**（2026-12-24）
+            #
+            #   原来只用 last_hit_at（空则退回 created_at）：
+            #   ``COALESCE(NULLIF(last_hit_at, ''), created_at)``
+            #
+            #   但历史数据里有 325 条 ``last_hit_at`` **早于** ``created_at``
+            #   （根因：合并老线索时把较新的 last_hit_at 覆盖成了更早的，
+            #   已修 db_storage.upsert_lead）。
+            #
+            #   这类线索会被排序压到**队尾** → 每轮名额被前面的占满 →
+            #   它们**从来没被处理过**（实测 6 条有作品、能留言的真客户
+            #   一直排在 #7~#12，从没轮到）。
+            #
+            #   所以排序键改成两个时间的**较大者**：
+            #   即使库里还有历史脏数据，也能按「实际最近的活动时间」排。
             #
             # ⚠ 前面的 CASE：pending 排前面，not_found（这次没搜到、
             #   等下轮重试的）排后面 —— 别让它们把每轮名额占满。
             sql.append(
                 " ORDER BY CASE outreach_status WHEN 'pending' THEN 0 ELSE 1 END, "
-                "COALESCE(NULLIF(last_hit_at, ''), created_at) DESC, "
+                "MAX(COALESCE(NULLIF(last_hit_at, ''), ''), "
+                "    COALESCE(NULLIF(created_at, ''), '')) DESC, "
                 "intent_score DESC, id DESC"
             )
         try:
