@@ -8,7 +8,9 @@
 """
 from __future__ import annotations
 
+import os
 import pathlib
+import signal
 import subprocess
 from typing import Any
 
@@ -487,6 +489,74 @@ class Browser:
                 self._pw.stop()
         except Exception:
             pass
+
+
+def find_browser_processes(profile_dir: str | pathlib.Path) -> list[int]:
+    """找出属于这个 profile 的浏览器进程（**只查不杀**，方便单测）"""
+    profile = str(pathlib.Path(profile_dir).expanduser())
+    try:
+        out = subprocess.run(
+            ["/bin/ps", "-eo", "pid=,ppid=,command="],
+            capture_output=True, text=True, timeout=10)
+    except Exception:
+        return []
+
+    mine: list[int] = []
+    kids: dict[int, list[int]] = {}
+    for line in (out.stdout or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 2)
+        if len(parts) < 3:
+            continue
+        try:
+            pid = int(parts[0])
+            ppid = int(parts[1])
+        except ValueError:
+            continue
+        cmd = parts[2]
+        kids.setdefault(ppid, []).append(pid)
+        if "--user-data-dir=" in cmd and profile in cmd:
+            mine.append(pid)
+
+    # 主进程 + 它的所有后代（渲染进程/GPU 进程的命令行里没有 --user-data-dir）
+    targets: set[int] = set()
+    stack = list(mine)
+    while stack:
+        pid = stack.pop()
+        if pid in targets or pid == os.getpid():
+            continue
+        targets.add(pid)
+        stack.extend(kids.get(pid, []))
+    return sorted(targets)
+
+
+def kill_browser_processes(profile_dir: str | pathlib.Path) -> list[int]:
+    """把这个 profile 的浏览器进程**全杀掉**（卡死救援）
+
+    为什么需要（2026-12-24 实测）
+    ----------------------------
+    页面主线程被卡死时，Playwright 的**任何**调用都回不来 ——
+    连 ``locator.inner_text(timeout=8000)`` 的超时都**不生效**
+    （实测卡了 74 秒以上，超时一次都没触发）。
+
+    唯一能真正打断死锁的办法就是**杀掉浏览器进程**：
+    进程一死，驱动端会报 "Target closed"，那个阻塞的调用就抛异常回来了
+    → worker 接住 → 这一轮结束 → 下一轮重建浏览器（120 秒后）
+    → 比「重启整个服务」（8-10 分钟）快得多。
+
+    ⚠ 只杀**属于这个 profile** 的进程（命令行里带 ``--user-data-dir=<profile>``），
+      **绝不碰用户自己开的浏览器**。
+    """
+    killed: list[int] = []
+    for pid in find_browser_processes(profile_dir):
+        try:
+            os.kill(pid, signal.SIGKILL)
+            killed.append(pid)
+        except Exception:
+            pass
+    return killed
 
 
 class Session:

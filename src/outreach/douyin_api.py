@@ -305,9 +305,11 @@ class SearchNotReady(DouyinError):
 
 class Douyin:
     def __init__(self, page: Page, shot_dir: str | pathlib.Path | None = None,
-                 log: Callable[[str], None] = print):
+                 log: Callable[[str], None] = print,
+                 profile_dir: str | pathlib.Path | None = None):
         self.page = page
         self.log = log
+        self.profile_dir = str(profile_dir or "")
         self.shot_dir = pathlib.Path(shot_dir) if shot_dir else None
         if self.shot_dir:
             self.shot_dir.mkdir(parents=True, exist_ok=True)
@@ -387,6 +389,7 @@ class Douyin:
         self._step = ""
         self._step_at = time.time()
         self._lead = ""
+        self._rescued = False
         self._step_watchdog: threading.Thread | None = None
         try:
             page.on("response", self._on_decision)
@@ -395,7 +398,7 @@ class Douyin:
         self._start_step_watchdog()
 
     # ================================================================
-    # 「卡在哪一步」看门狗
+    # 「卡在哪一步」看门狗 + 卡死救援
     # ================================================================
 
     def _start_step_watchdog(self) -> None:
@@ -417,6 +420,17 @@ class Douyin:
                         )
                         # 重置计时：继续等，但让「多久了」继续往上走
                         self._step_at = time.time() - 45
+                        # ⚠ 真的卡死超过 2 分钟 → **杀掉浏览器进程**救援
+                        #
+                        # 为什么必须杀进程（2026-12-24 实测）：
+                        #   页面主线程被卡死时，Playwright 的**任何**调用都回不来 ——
+                        #   连 ``locator.inner_text(timeout=8000)`` 的超时都**不生效**
+                        #   （实测卡了 74 秒以上，超时一次都没触发）。
+                        #   进程一死，驱动端报 "Target closed"，
+                        #   那个阻塞的调用就抛异常回来了 → 这一轮结束 → 下一轮重建。
+                        #   比「重启整个服务」快一个数量级。
+                        if elapsed >= 120 and not self._rescued:
+                            self._rescue(step, lead)
                 except Exception:
                     return
 
@@ -471,6 +485,34 @@ class Douyin:
             return fn(*args, **kwargs)
         finally:
             self._touch_step()
+
+    def _rescue(self, step: str, lead: str) -> None:
+        """卡死救援：杀掉浏览器进程，让那个阻塞的调用抛异常回来
+
+        ⚠ 只杀**我们自己的**触达浏览器（命令行里带本 profile 的），
+          不碰用户自己开的浏览器。
+        """
+        self._rescued = True
+        try:
+            from .browser import kill_browser_processes
+
+            pids: list[int] = []
+            if getattr(self, "profile_dir", ""):
+                pids = kill_browser_processes(self.profile_dir)
+            self.log(
+                f"  🚑 浏览器卡死救援：杀掉 {len(pids)} 个进程"
+                f"（最后一步：{step or '（未标记）'}）"
+            )
+        except Exception as e:
+            self._log_safe(f"  🚑 浏览器卡死救援失败: {e}")
+            return
+        # 常驻会话的标志位要清掉 → 下一轮才会重新开浏览器
+        try:
+            from .browser import Session
+
+            Session.close()
+        except Exception:
+            pass
 
     def _log_safe(self, msg: str) -> None:
         """打日志 —— 但**绝不能**因为打日志失败而把异常处理本身搞崩

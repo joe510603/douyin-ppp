@@ -1228,6 +1228,15 @@ class OutreachWorker:
             with self._page_ctx(profile_dir, bool(o.headless), session) as page:
                 self._page = page
                 dy = Douyin(page, shot_dir=shots, log=self.log)
+                # 告诉浏览器层「我们的 profile 在哪」——
+                # 卡死救援时要靠它只杀**我们自己的**浏览器（2026-12-24）
+                #
+                # ⚠ 用赋值而不是构造参数：测试里把 Douyin 换成了只接受
+                #   3 个参数的替身，构造参数会直接把那些测试打挂。
+                try:
+                    dy.profile_dir = str(profile_dir)
+                except Exception:
+                    pass
                 # 给它一个「必然存在」的对照账号（自家门店号）——
                 # 用来分清「页面说这个人不存在」是**他真没了**还是**我们被降级了**
                 # （降级壳页里也写着「用户不存在」，不对照就会冤死真客户）。
