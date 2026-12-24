@@ -1164,6 +1164,23 @@ class OutreachWorker:
                 self.log(f"   ↩ 把 {stuck} 条卡住的线索退回队列（上一轮中断留下的）")
         except Exception as e:
             self.log(f"   ⚠️ 清理卡住的线索失败: {e}")
+        # ⚠⚠ ``_only_set`` 必须在**查询之前**设好（2026-12-24 生产实测）
+        #
+        #   ``_touch_since()`` / ``_touch_until()`` 会看 ``self._only_set``，
+        #   决定要不要用批次范围（created_at 的上下界）过滤。
+        #   原来 ``_only_set`` 是在查询**之后**才赋值 →
+        #   查询时它还是空的 → 批次范围**照样生效** → 新线索（今天创建的）
+        #   被滤掉 → 后面再按 only 过滤时名单里已经没有它了。
+        #
+        #   后果（即时触达彻底跑不了）：
+        #   新线索入队 → ``run(limit=1, only=[did])`` →
+        #   日志「只处理指定的 0 条」→「跑偏了：实际处理 （一条都没处理）」
+        #   → 重试 3 次 → 放弃。**新线索即时触达全部失效。**
+        #
+        #   顺序：先认下 only，再查询（查询才知道该不该用批次范围）。
+        if only:
+            only_set = {str(x).strip().lower() for x in only if str(x).strip()}
+            self._only_set = only_set
         leads = self.st.pending_leads(
             intent_levels=list(o.intent_levels or []),
             stores=list(o.stores or []),
@@ -1176,8 +1193,6 @@ class OutreachWorker:
         dedupe_days = int(o.dedupe_days or 30)
 
         if only:
-            only_set = {str(x).strip().lower() for x in only if str(x).strip()}
-            self._only_set = only_set
             leads = [ld for ld in leads if str(ld.get("display_id") or "").lower() in only_set]
             self.log(f"   只处理指定的 {len(leads)} 条")
 
