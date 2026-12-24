@@ -69,6 +69,11 @@ class _FakePage:
             def text_content(self, timeout=0):
                 return page._title if selector == "title" else ""
 
+            def inner_html(self, timeout=0):
+                # 生产代码读 HTML 也改用带超时的 locator
+                # （page.content() 没有超时 → 页面卡住会永久阻塞）
+                return page._html if selector == "html" else ""
+
         return _Loc()
 
     def inner_text(self, _selector="body"):

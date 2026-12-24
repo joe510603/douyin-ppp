@@ -514,6 +514,20 @@ class Douyin:
         except Exception:
             pass
 
+    def _eval(self, script: str, *args):
+        """跑一段页面 JS —— **带步骤标记**
+
+        ⚠ ``page.evaluate()`` 在 Playwright 同步 API 里**没有超时参数**：
+        页面主线程被卡住时它会**永久阻塞**（实测会卡 74 秒以上）。
+        标记它至少能让看门狗说出「卡在跑 JS」，
+        真卡死时救援机制会杀掉浏览器把它打断。
+        """
+        self._mark_step("跑页面 JS")
+        try:
+            return self.page.evaluate(script, *args)
+        finally:
+            self._touch_step()
+
     def _log_safe(self, msg: str) -> None:
         """打日志 —— 但**绝不能**因为打日志失败而把异常处理本身搞崩
 
@@ -723,7 +737,16 @@ class Douyin:
         except Exception:
             title = ""
         try:
-            html = self.page.content() or ""
+            # ⚠ page.content() 没有超时 → 页面主线程卡住时会**永久阻塞**
+            # 改用带超时的 locator（实测 locator 的超时是真生效的）
+            html = ""
+            try:
+                self._mark_step("读页面 HTML")
+                html = self.page.locator("html").inner_html(timeout=6000) or ""
+            except Exception:
+                html = ""
+            finally:
+                self._touch_step()
         except Exception:
             html = ""
         if ("验证" in title) or ("验证码" in title) or ("验证码中间页" in html):
@@ -762,7 +785,7 @@ class Douyin:
         #
         # 所以还得看 iframe 元素本身（它在父页面里，看得到 src 和尺寸）。
         try:
-            real_captcha = self.page.evaluate(
+            real_captcha = self._eval(
                 """() => {
                   // ① 容器里有文字（老规则）
                   const sels = ['#captcha_container','.captcha_verify_container','.captcha-verify-container'];
@@ -1031,7 +1054,7 @@ class Douyin:
     def _scroll_more_users(self) -> None:
         """在搜索结果页往下滚，逼抖音加载下一页用户"""
         try:
-            self.page.mouse.wheel(0, 3000)
+            self._guarded('滚动页面', self.page.mouse.wheel, 0, 3000)
         except Exception:
             pass
 
@@ -1057,7 +1080,7 @@ class Douyin:
         end = time.time() + timeout / 1000
         while time.time() < end:
             try:
-                clicked = self.page.evaluate(
+                clicked = self._eval(
                     """() => {
                       // 优先用抖音自己的 tab class（'semi-tabs-tab' 是稳定的）
                       const named = document.querySelectorAll(
@@ -1834,7 +1857,7 @@ class Douyin:
         好歹能捞到没被吃掉的微信 / QQ。
         """
         try:
-            txt = self.page.evaluate(
+            txt = self._eval(
                 """() => {
                   const box = document.querySelector('[data-e2e="user-info"]');
                   if (!box || !box.lastElementChild) return '';
@@ -1940,7 +1963,7 @@ class Douyin:
             # 再滚一次给它机会（有的号挂载慢）
             data += self._capture(
                 "/aweme/v1/web/aweme/post/",
-                lambda: self.page.mouse.wheel(0, 1800),
+                lambda: self._guarded('滚动页面', self.page.mouse.wheel, 0, 1800),
                 timeout=6000,
                 expect=lambda j: bool(j.get("aweme_list")),
                 settle=600,
@@ -1992,7 +2015,7 @@ class Douyin:
         # 页脚有一堆 source=Baiduspider 的推荐视频，绝不能拿来发评论（那是别人的作品）。
         dom: list[dict] = []
         try:
-            rows = self.page.evaluate(
+            rows = self._eval(
                 """() => {
                   const out = [];
                   const box = document.querySelector('[data-e2e="user-post-list"]')
@@ -2117,7 +2140,7 @@ class Douyin:
         while time.time() < deadline:
             try:
                 cur = self.page.url
-                ok = self.page.evaluate(
+                ok = self._eval(
                     """() => {
                         const body = (document.body.innerText || '');
                         const loading = body.includes('加载中') && body.length < 400;
@@ -2141,7 +2164,7 @@ class Douyin:
 
     def _has_visible_comment_input(self) -> bool:
         try:
-            return bool(self.page.evaluate(
+            return bool(self._eval(
                 """() => {
                     const els = document.querySelectorAll('[class*="comment-input"]');
                     for (const el of els) {
@@ -2218,7 +2241,7 @@ class Douyin:
         """发送键是个红色纸飞机图标（path fill=#FE2C55），没有文字，
         所以按坐标点它；找不到就返回 None（外面会退回按回车）。"""
         try:
-            return self.page.evaluate(
+            return self._eval(
                 """() => {
                   const root = document.querySelector('.commentInput-right-ct')
                             || document.querySelector('[class*="comment-"]') || document;
@@ -2243,7 +2266,7 @@ class Douyin:
     def _input_text(self, el=None) -> str:
         """实时读评论框里的内容。元素句柄在面板重渲染后会失效，所以每次重新查。"""
         try:
-            return (self.page.evaluate(
+            return (self._eval(
                 """() => {
                     const ed = document.querySelector('.DraftEditor-root [contenteditable="true"]')
                             || document.querySelector('[class*="comment-input"] [contenteditable="true"]')
@@ -2266,7 +2289,9 @@ class Douyin:
         # net::ERR_ABORTED。这不是真的失败，页面其实在跳，等它落稳就行。
         for attempt in (1, 2):
             try:
-                self.page.goto(url, wait_until="domcontentloaded", timeout=45000)
+                self._guarded('打开作品页',
+                              self.page.goto, url,
+                              wait_until="domcontentloaded", timeout=45000)
                 break
             except Exception as e:
                 msg = str(e).splitlines()[0][:70]
@@ -2447,7 +2472,7 @@ class Douyin:
         waited = 0.0
         while waited <= timeout:
             try:
-                hit = self.page.evaluate(
+                hit = self._eval(
                     """(probe) => {
                         // ⚠️ 不能拿 document.body.innerText 判断：刚敲进去的文字还在输入框里，
                         // 会恒判「已出现」。只看评论区容器，并扣掉编辑器里的文字。
@@ -2525,7 +2550,7 @@ class Douyin:
             # 滚评论列表，把分页都拉出来
             for _ in range(max(1, scrolls)):
                 try:
-                    self.page.evaluate(
+                    self._eval(
                         """() => {
                           const box = document.querySelector('[data-e2e="comment-list"], .comment-mainContent, div[class*="commentList"]');
                           if (box) box.scrollTop = box.scrollHeight;
@@ -2565,7 +2590,7 @@ class Douyin:
         if not found:
             # 接口没抓到就退回看页面文字
             try:
-                dom = self.page.evaluate("() => document.body.innerText") or ""
+                dom = self._eval("() => document.body.innerText") or ""
             except Exception:
                 dom = ""
             if key in dom:
@@ -2583,7 +2608,7 @@ class Douyin:
         容器找不到时直接退回 body.innerText——宁可多抓，也别把「已发出」误判成失败。
         """
         try:
-            return self.page.evaluate(
+            return self._eval(
                 r"""() => {
                   const ed = document.querySelector('.messageMsgInputcontainer [contenteditable="true"]')
                          || document.querySelector('[data-placeholder="发送消息"]');
@@ -2712,7 +2737,7 @@ class Douyin:
         # 所以要显式校验 document.activeElement，没焦点就再点/整段插入，最多试 3 轮。
         def _editor_text() -> str:
             try:
-                return self.page.evaluate(
+                return self._eval(
                     """() => { const e = document.querySelector('.messageMsgInputcontainer [contenteditable="true"]')
                                      || document.querySelector('[data-placeholder="发送消息"]');
                         return e ? (e.innerText || '') : ''; }"""
@@ -2722,7 +2747,7 @@ class Douyin:
 
         def _focused() -> bool:
             try:
-                return bool(self.page.evaluate(
+                return bool(self._eval(
                     """() => { const a = document.activeElement;
                         return !!a && a.getAttribute && a.getAttribute('data-slate-editor') === 'true'; }"""
                 ))
