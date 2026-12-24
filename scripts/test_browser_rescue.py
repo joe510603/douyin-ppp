@@ -78,22 +78,26 @@ def main() -> int:
 
     threading.Thread(target=_rescuer, daemon=True).start()
 
-    print("=== 2. 主线程调 inner_text(timeout=8000) —— 它会不会自己超时？ ===")
+    print("=== 2. 主线程调 page.evaluate() —— 它没有超时参数 ===")
+    # ⚠ 这里**故意**用 evaluate 而不是 locator：
+    #   · locator 的超时是真生效的（实测 8.0s 准点抛）→ 测不到救援
+    #   · evaluate 没有超时 → 才会真卡死 → 这才是生产的场景
+    #     （生产里卡住的就是这一类调用）
     t0 = time.time()
     rc = 0
     try:
-        txt = page.locator("body").inner_text(timeout=8000)
-        print(f"   ℹ️ 自己回来了（{time.time() - t0:.1f}s）：{str(txt)[:40]!r}")
+        txt = page.evaluate("1+1")
+        print(f"   ℹ️ 自己回来了（{time.time() - t0:.1f}s）：{txt!r}")
         print("   → 本次没造出真卡死，跳过救援验证")
     except Exception as e:
         elapsed = time.time() - t0
         name = type(e).__name__
         print(f"   调用在 {elapsed:.1f}s 后抛异常：{name}: {str(e)[:100]}")
-        if name == "TimeoutError" and elapsed < 15:
-            print("   → ⚠️ 超时参数生效了（页面主线程卡死时它会兜底）")
-        elif name == "TargetClosedError":
+        if name == "TargetClosedError":
             print("   ✅ **救援成功**：浏览器被杀 → 那个阻塞的调用抛异常回来了")
-            print(f"   （卡了 {elapsed:.1f} 秒；那 8 秒的超时**没有**兜住它）")
+            print(f"   （卡了 {elapsed:.1f} 秒；evaluate 没有超时，**只有救援能救它**）")
+        elif name == "TimeoutError":
+            print("   → 超时兜底了（这次没走到救援）")
         else:
             print(f"   → 意外结果：{name}")
             rc = 1
