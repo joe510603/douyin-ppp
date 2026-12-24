@@ -705,6 +705,16 @@ class OutreachWorker:
         deadline = time.time() + minutes * 60
         ev.clear()
         self.waiting_human = True
+        # ⚠ 等人工验证是**主动等待**（最多 30 分钟），不是卡死。
+        #   不告诉看门狗的话，它会在这段时间里反复报「没动静」，
+        #   超过 120 秒还会**杀掉浏览器**——而人正在那个窗口里手动验证！
+        #   （2026-12-24 实测踩过：私信后等 102 秒就被误判成卡死）
+        dy = getattr(self, "_dy", None)
+        if dy is not None:
+            try:
+                dy.enter_idle(minutes * 60 + 30, "等人工验证")
+            except Exception:
+                pass
         self._emit(type="captcha_wait", error=reason, minutes=minutes)
         self.log(f"⏸ 已暂停，等你手动验证（最多等 {minutes} 分钟）")
         self.log("   网页上点「打开浏览器窗口」可以把它叫到屏幕中间，你自己操作")
@@ -742,6 +752,12 @@ class OutreachWorker:
             return False
         finally:
             self.waiting_human = False
+            # 等人工验证结束 → 恢复正常计时（否则下一步会被当成「已经卡了很久」）
+            if dy is not None:
+                try:
+                    dy.exit_idle()
+                except Exception:
+                    pass
 
     def _有新线索在排队(self) -> bool:
         """即时触达队列里有没有等着发的新线索？
@@ -805,11 +821,26 @@ class OutreachWorker:
 
     def _sleep(self, sec: float) -> None:
         """可被 stop_reason 打断的等待"""
+        # ⚠ 主动等待 ≠ 卡死（2026-12-24）
+        #   这段时间页面本来就没动静 → 看门狗会把「正常的间隔」
+        #   判成「浏览器卡死」→ 刷屏 + 差点误杀浏览器。
+        #   所以等之前先告诉看门狗「我在等，别计时」。
+        dy = getattr(self, "_dy", None)
+        if dy is not None:
+            try:
+                dy.enter_idle(sec + 5, "两条之间的间隔")
+            except Exception:
+                pass
         end = time.time() + sec
         while time.time() < end:
             if self.stop_reason:
-                return
+                break
             time.sleep(min(1.0, end - time.time()))
+        if dy is not None:
+            try:
+                dy.exit_idle()
+            except Exception:
+                pass
 
     def _sleep_between(self) -> None:
         """两条之间的等待"""

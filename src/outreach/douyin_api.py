@@ -391,6 +391,22 @@ class Douyin:
         self._lead = ""
         self._rescued = False
         self._step_watchdog: threading.Thread | None = None
+        # ---- 「现在是在等，不是在跑」----
+        #
+        # ⚠⚠ 2026-12-24 实测踩到：看门狗分不清「这一步卡住了」和
+        #   「主线程在等（两条之间的间隔、等人工验证、等验证码）」。
+        #   两者都表现为「一段时间没动静」→ 等待被误报成卡死。
+        #   实测：私信成功后要等 90~150 秒（dm_delay_min/max），
+        #   这段等待被判成「60 秒没动静」→ 日志刷屏 + 差点误杀浏览器。
+        #
+        # 所以这里显式区分两种状态：
+        #   _idle_until > 0 → 主线程正在**主动等待**（不算卡死，不计时）
+        #   _idle_until == 0 → 主线程在**跑步骤**（卡死了才计时）
+        self._idle_until = 0.0
+        self._idle_reason = ""
+        # 看门狗上次**播报**的时间 —— 只用来控制刷屏频率，
+        # 不能拿它当「卡住了多久」的计时基准（那会把救援阈值顶到够不着）。
+        self._last_report_at = 0.0
         try:
             page.on("response", self._on_decision)
         except Exception:
@@ -406,31 +422,7 @@ class Douyin:
             while True:
                 try:
                     time.sleep(15)
-                    step = self._step
-                    if not step:
-                        continue
-                    elapsed = time.time() - self._step_at
-                    if elapsed >= 60:
-                        # 每 45 秒报一次（别刷屏）
-                        lead = getattr(self, "_lead", "") or ""
-                        ctx = f"（线索：{lead}）" if lead else ""
-                        self.log(
-                            f"  ⏳ 浏览器已经 {int(elapsed)} 秒没有新动静了"
-                            f"{ctx}　最后一步：{step or '（未标记）'}"
-                        )
-                        # 重置计时：继续等，但让「多久了」继续往上走
-                        self._step_at = time.time() - 45
-                        # ⚠ 真的卡死超过 2 分钟 → **杀掉浏览器进程**救援
-                        #
-                        # 为什么必须杀进程（2026-12-24 实测）：
-                        #   页面主线程被卡死时，Playwright 的**任何**调用都回不来 ——
-                        #   连 ``locator.inner_text(timeout=8000)`` 的超时都**不生效**
-                        #   （实测卡了 74 秒以上，超时一次都没触发）。
-                        #   进程一死，驱动端报 "Target closed"，
-                        #   那个阻塞的调用就抛异常回来了 → 这一轮结束 → 下一轮重建。
-                        #   比「重启整个服务」快一个数量级。
-                        if elapsed >= 120 and not self._rescued:
-                            self._rescue(step, lead)
+                    self._check_stall(time.time())
                 except Exception:
                     return
 
@@ -441,10 +433,88 @@ class Douyin:
         except Exception:
             self._step_watchdog = None
 
+    def _check_stall(self, now: float) -> None:
+        """看门狗的**判定**（抽成独立方法，好单测）
+
+        ⚠ 这个方法里**不能**动 ``self._step_at``（除非是主动等待期）：
+          它是「这一步真正开始卡住的时间」。
+          以前在这里把它重置成「45 秒前」→ 每轮 elapsed 都被钉回 60 →
+          ``elapsed >= 120`` 的救援阈值**永远到不了** →
+          救援机制形同虚设（实测 300 秒真卡死，一次都没触发）。
+
+        刷屏频率用独立的 ``_last_report_at`` 控制。
+        """
+        step = self._step
+        if not step:
+            return
+        # ---- 主动等待期：不算卡死 ----
+        #
+        # ⚠ 2026-12-24：主线程在等（两条之间的间隔、等人工验证）
+        #   时，页面本来就没动静 → 被误报成「没动静」→
+        #   日志刷屏，还差点把正常等待当成卡死去杀浏览器。
+        if self._idle_until > now:
+            # 等待期间**重置计时基准**：等完之后重新开始算，
+            # 否则等待前残留的时间会一出来就算成卡死。
+            self._step_at = now
+            return
+        elapsed = now - self._step_at
+        if elapsed < 60:
+            return
+        lead = getattr(self, "_lead", "") or ""
+        # 刷屏限流：每 60 秒最多报一次
+        # （看门狗 15 秒醒一次 → 不限流的话 120 秒里会报 4 次）
+        if now - self._last_report_at >= 60:
+            ctx = f"（线索：{lead}）" if lead else ""
+            self.log(
+                f"  ⏳ 浏览器已经 {int(elapsed)} 秒没有新动静了"
+                f"{ctx}　最后一步：{step or '（未标记）'}"
+            )
+            self._last_report_at = now
+        # ⚠ 真的卡死超过 2 分钟 → **杀掉浏览器进程**救援
+        #
+        # 为什么必须杀进程（2026-12-24 实测）：
+        #   页面主线程被卡死时，Playwright 的**任何**调用都回不来 ——
+        #   连 ``locator.inner_text(timeout=8000)`` 的超时都**不生效**
+        #   （实测卡了 74 秒以上，超时一次都没触发）。
+        #   进程一死，驱动端报 "Target closed"，
+        #   那个阻塞的调用就抛异常回来了 → 这一轮结束 → 下一轮重建。
+        #   比「重启整个服务」快一个数量级。
+        #
+        # ⚠ 救援判断**不受刷屏限流影响**（限流只挡日志，不挡救援）。
+        if elapsed >= 120 and not self._rescued:
+            self._rescue(step, lead)
+
     def _mark_step(self, step: str) -> None:
         """标记「现在在做哪一步」（给看门狗用）"""
         try:
             self._step = step
+            self._step_at = time.time()
+        except Exception:
+            pass
+
+    def enter_idle(self, seconds: float, reason: str = "") -> None:
+        """告诉看门狗「接下来这段时间是**主动等待**，不是卡死」
+
+        ⚠ 为什么需要（2026-12-24 实测）：
+          两条线索之间的间隔是 27~150 秒（私信后更久），
+          等人工验证最多 30 分钟。这段时间页面**本来就没动静**，
+          但看门狗只看「多久没动静」→ 把正常等待判成卡死 →
+          日志刷屏 + 差点误杀浏览器（而那正是它该干的**反过来**的事）。
+
+        用法：``enter_idle(sec, "两条之间的间隔")``，等待结束后不用管，
+        下一次 ``_mark_step`` / ``_touch_step`` 会自动恢复计时。
+        """
+        try:
+            self._idle_until = time.time() + max(0.0, float(seconds or 0))
+            self._idle_reason = str(reason or "")
+        except Exception:
+            pass
+
+    def exit_idle(self) -> None:
+        """结束「主动等待」，恢复卡死计时"""
+        try:
+            self._idle_until = 0.0
+            self._idle_reason = ""
             self._step_at = time.time()
         except Exception:
             pass
