@@ -1359,7 +1359,13 @@ async def outreach_stall_watchdog_loop():
     while True:
         try:
             cfg = get_config()
-            if not getattr(cfg.notify, "alert_outreach_stalled", True):
+            # ⚠ 两个告警各有各的开关（2026-12-24）
+            # 以前只有一个开关，批量那个跟着一起关/一起开 ——
+            # 结果「关掉即时通道的告警」会**连批量卡死的告警也关掉**。
+            alert_instant = bool(getattr(cfg.notify, "alert_outreach_stalled", True))
+            alert_batch = bool(
+                getattr(cfg.notify, "alert_outreach_batch_stalled", True))
+            if not (alert_instant or alert_batch):
                 continue
 
             from src.outreach.instant_trigger import get_instant_trigger
@@ -1441,7 +1447,7 @@ async def outreach_stall_watchdog_loop():
 
             if batch_stalled:
                 # 批量这一轮卡住了 → 告警（独立健康检查会据此重启服务）
-                if time.time() - last_batch_alert_at >= 1800:
+                if alert_batch and time.time() - last_batch_alert_at >= 1800:
                     last_batch_alert_at = time.time()
                     log.error(
                         f"🚨 批量触达卡住：这一轮已经 {batch_since_progress // 60} "
@@ -1462,6 +1468,10 @@ async def outreach_stall_watchdog_loop():
                         log.opt(exception=True).error(f"批量触达卡住告警异常: {e}")
 
             if not stalled:
+                continue
+
+            # 即时通道的告警开关单独管（2026-12-24）
+            if not alert_instant:
                 continue
 
             # ⚠ 批量卡住时，别再发一张「触达通道卡住」的卡（2026-12-24）
