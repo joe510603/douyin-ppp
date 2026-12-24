@@ -279,6 +279,21 @@ class NotifyConfig(BaseModel):
     # 判据：队列里有货，且「距上次跑完一条」超过下面的分钟数。
     alert_outreach_stalled: bool = True
     alert_outreach_stalled_minutes: int = 30
+    # 「批量触达这一轮卡住了」告警（默认开，2026-12-24 加）。
+    #
+    # ⚠ 为什么必须和上面那个阈值**分开**：
+    #   上面那个（30 分钟）会被「等人扫码的时长 +5」顶上去
+    #   （即时触达的单条硬超时比扫码时长长，不然会把合法的等待误报成卡死）。
+    #   但批量那一轮**没有**这个约束 —— 等人工扫码时 `waiting_human=True`，
+    #   判据本身就会豁免，**不需要**把阈值顶到 35 分钟。
+    #
+    # 实测依据（2026-12-24 量了 106 条真实线索）：
+    #   · 单条处理耗时：中位 12.3s、p99 19.5s、最大 21.5s
+    #   · 相邻两条之间的进度间隔：最多约 150s（含每 5 条一次的 60-90s 休息）
+    # 所以 8 分钟有 3 倍以上余量，而原来的 35 分钟把每次卡死的损失
+    # 拉到了 35 分钟（一晚上卡 3 次 = 白扔 1.75 小时）。
+    alert_outreach_batch_stalled: bool = True
+    alert_outreach_batch_stalled_minutes: int = 8
 
     # ---- 多维表格（线索表）----
     bitable_enabled: bool = False

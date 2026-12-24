@@ -73,6 +73,41 @@ def test_批量卡住判定用阈值边界():
     assert app_mod._judge_batch_stalled(True, 1800, stall_minutes=30) is True
 
 
+def test_批量阈值必须独立于即时通道的阈值():
+    """⚠ 2026-12-24 实测修的 bug：
+    批量那一轮**跟着**用了即时通道的阈值，
+    而即时通道的阈值会被「等人扫码的时长 +5」顶到 35 分钟
+    → 每次卡死都白扔 35 分钟（一晚上卡 3 次 = 1.75 小时）。
+
+    实测依据：单条线索处理耗时最大 21.5s，相邻进度间隔最大约 150s
+    → 8 分钟有 3 倍余量。"""
+    h = app_mod._compute_outreach_health(
+        queued=1, since_success=0, in_progress=0, waiting_human=False,
+        stall_minutes=35,          # ← 即时通道：被扫码时长顶上去的
+        batch_stall_minutes=8,     # ← 批量：自己的阈值
+        batch_running=True,
+        batch_since_progress=9 * 60,
+    )
+    assert h["batch_stalled"] is True, "9 分钟没进展 → 批量应该判卡住（阈值 8 分钟）"
+
+    h2 = app_mod._compute_outreach_health(
+        queued=1, since_success=0, in_progress=0, waiting_human=False,
+        stall_minutes=35,
+        batch_stall_minutes=8,
+        batch_running=True,
+        batch_since_progress=7 * 60,
+    )
+    assert h2["batch_stalled"] is False, "7 分钟没进展 → 还没到 8 分钟，不该判卡住"
+
+
+def test_批量阈值不给时退回用即时通道阈值():
+    h = app_mod._compute_outreach_health(
+        queued=1, since_success=0, in_progress=0, waiting_human=False,
+        stall_minutes=30, batch_running=True, batch_since_progress=1800,
+    )
+    assert h["batch_stalled"] is True
+
+
 def test_批量卡住时等人工扫码不算卡死():
     """用户在扫码 → 那不是卡死"""
     assert app_mod._judge_batch_stalled(

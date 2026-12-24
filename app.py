@@ -14,6 +14,7 @@ import sys
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Optional
 
 # 确保项目根目录在 sys.path 中
 sys.path.insert(0, str(Path(__file__).parent.resolve()))
@@ -1257,8 +1258,9 @@ def _compute_outreach_health(
     in_progress: int,
     waiting_human: bool,
     stall_minutes: int,
-    batch_running: bool,
-    batch_since_progress: int,
+    batch_stall_minutes: Optional[int] = None,
+    batch_running: bool = False,
+    batch_since_progress: int = 0,
     batch_current: str = "",
     running: bool = False,
     in_progress_lead: str = "",
@@ -1277,9 +1279,17 @@ def _compute_outreach_health(
     看门狗循环就会抛 NameError → **整个循环静默死掉**，
     页面上的「触达停滞检测」从此再也不工作。
     抽成一个函数 → 只算一次、只算对一次、可被单测覆盖。
+
+    ⚠ ``batch_stall_minutes`` 必须和 ``stall_minutes`` **分开**（2026-12-24）：
+    即时通道的阈值会被「等人扫码的时长 +5」顶上去（35 分钟），
+    那是给「单条硬超时」兜底的；
+    批量那一轮没有单条硬超时，而且等人工时 ``waiting_human`` 已经豁免 ——
+    跟着用 35 分钟的话，每次卡死都要白扔 35 分钟。
     """
+    if batch_stall_minutes is None:
+        batch_stall_minutes = stall_minutes
     batch_stalled = _judge_batch_stalled(
-        batch_running, batch_since_progress, waiting_human, stall_minutes
+        batch_running, batch_since_progress, waiting_human, batch_stall_minutes
     )
     stalled = _judge_outreach_stalled(
         queued, since_success, in_progress, waiting_human, stall_minutes,
@@ -1388,6 +1398,12 @@ async def outreach_stall_watchdog_loop():
                 captcha_min = 0
             if captcha_min:
                 stall_min = max(stall_min, captcha_min + 5)
+            # 批量那一轮用**自己的**阈值（2026-12-24）：
+            # 即时通道那个会被「扫码时长 +5」顶到 35 分钟，
+            # 批量不需要（等人工时 waiting_human 已经豁免）——
+            # 跟着用 35 分钟的话，每次卡死都要白扔 35 分钟。
+            batch_stall_min = int(
+                getattr(cfg.notify, "alert_outreach_batch_stalled_minutes", 8) or 8)
 
             # 卡在「搜索中/已定位」超过 1 小时的线索 → 退回队列
             stuck = await _release_stuck_outreach_leads(older_minutes=60)
@@ -1407,6 +1423,7 @@ async def outreach_stall_watchdog_loop():
                 in_progress=in_progress,
                 waiting_human=waiting_human,
                 stall_minutes=stall_min,
+                batch_stall_minutes=batch_stall_min,
                 batch_running=batch_running,
                 batch_since_progress=batch_since_progress,
                 batch_current=batch_current,
@@ -1445,6 +1462,17 @@ async def outreach_stall_watchdog_loop():
                         log.opt(exception=True).error(f"批量触达卡住告警异常: {e}")
 
             if not stalled:
+                continue
+
+            # ⚠ 批量卡住时，别再发一张「触达通道卡住」的卡（2026-12-24）
+            #
+            # 这两个告警是**同一个根因**：批量那一轮卡死 → 即时通道自然也发不出去。
+            # 实测 10:03 一晚上连发两张卡，用户看到的是重复噪音。
+            # 批量那张卡已经把「卡在处理哪条」「多久没进展」说得更清楚了。
+            if batch_stalled:
+                log.warning(
+                    "ℹ️ 批量卡住已单独告警，这里不再重复发「触达通道卡住」"
+                )
                 continue
 
             if time.time() - last_alert_at < 1800:
