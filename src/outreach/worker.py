@@ -1267,6 +1267,15 @@ class OutreachWorker:
                     # 告诉控制台「现在正在处理第几条」，进度条才有东西可画
                     self._emit(type="current", lead=lead, index=idx,
                                total=len(picked))
+                    # 告诉浏览器层「当前是哪条线索」——
+                    # 卡死时看门狗的告警里要能看出是哪条（2026-12-24）
+                    try:
+                        dy.set_current_lead(
+                            f"{lead.get('display_id') or ''} "
+                            f"{lead.get('nickname') or ''}".strip()
+                        )
+                    except Exception:
+                        pass
                     try:
                         self._handle_one(dy, lead, summary)
                         consecutive_errors = 0

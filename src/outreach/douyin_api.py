@@ -386,6 +386,7 @@ class Douyin:
         # 「这一步已经 X 秒没回来」→ 下次再卡，**日志里直接写着是哪一步**。
         self._step = ""
         self._step_at = time.time()
+        self._lead = ""
         self._step_watchdog: threading.Thread | None = None
         try:
             page.on("response", self._on_decision)
@@ -407,9 +408,12 @@ class Douyin:
                         continue
                     elapsed = time.time() - self._step_at
                     if elapsed >= 60:
-                        # 每 30 秒报一次（别刷屏）
+                        # 每 45 秒报一次（别刷屏）
+                        lead = getattr(self, "_lead", "") or ""
+                        ctx = f"（线索：{lead}）" if lead else ""
                         self.log(
-                            f"  ⏳ 浏览器这一步已经 {int(elapsed)} 秒没回来：{step}"
+                            f"  ⏳ 浏览器已经 {int(elapsed)} 秒没有新动静了"
+                            f"{ctx}　最后一步：{step or '（未标记）'}"
                         )
                         # 重置计时：继续等，但让「多久了」继续往上走
                         self._step_at = time.time() - 45
@@ -430,6 +434,43 @@ class Douyin:
             self._step_at = time.time()
         except Exception:
             pass
+
+    def _touch_step(self) -> None:
+        """刷新「这一步的时间戳」但**保留名字**
+
+        用途：某个调用**正常返回**后，把时间戳推到当前 →
+        看门狗就不会把「上一次调用的旧时间戳」当成卡死。
+        名字留着是为了给「卡在某个没标记的地方」时提供上下文。
+        """
+        try:
+            self._step_at = time.time()
+        except Exception:
+            pass
+
+    def set_current_lead(self, text: str) -> None:
+        """当前正在处理哪条线索（看门狗报卡死时带上它，方便定位）"""
+        try:
+            self._lead = str(text or "")[:120]
+        except Exception:
+            pass
+
+    def _guarded(self, step: str, fn, *args, **kwargs):
+        """跑一个可能卡死的浏览器调用：**进去前打标记，出来后刷新时间戳**
+
+        ⚠ 为什么不能只在调用**前**打标记（2026-12-24 实测踩到）：
+        第一版调用返回后标记原样留着 → 后面某段**没打标记**的慢操作
+        （比如 ``page.content()``）会被看门狗算到上一次那个步骤头上
+        → **指错了地方**（实测把「读页面正文」报成卡死点，
+          而那次 ``inner_text`` 的超时一次都没触发 → 它根本没卡）。
+
+        现在：调用返回就刷新时间戳（名字留着当上下文）
+        → 看门狗只在**真的卡住**时报，而且报的是最后进入的那一步。
+        """
+        self._mark_step(step)
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            self._touch_step()
 
     def _log_safe(self, msg: str) -> None:
         """打日志 —— 但**绝不能**因为打日志失败而把异常处理本身搞崩
@@ -514,9 +555,11 @@ class Douyin:
         → 这里吞掉返回空串 → 上层判「页面没渲染出来」
         → 这条退回队列，**整轮继续**（而不是卡死）。
         """
-        self._mark_step("读页面正文（inner_text）")
         try:
-            return self.page.locator("body").inner_text(timeout=8000) or ""
+            return self._guarded(
+                "读页面正文（inner_text）",
+                lambda: self.page.locator("body").inner_text(timeout=8000),
+            ) or ""
         except Exception as e:
             # ⚠ 这里不能直接用 self.log：异常处理本身再抛一次就很难看了
             self._log_safe(f"  ⚠️ 读页面正文超时/失败（{str(e).splitlines()[0][:60]}）")
@@ -529,9 +572,11 @@ class Douyin:
         改用 ``locator.text_content(timeout=...)``：超时是客户端判的，
         页面再卡也会按时抛 → 这里吞掉返回空串。
         """
-        self._mark_step("读页面标题（title）")
         try:
-            return self.page.locator("title").text_content(timeout=5000) or ""
+            return self._guarded(
+                "读页面标题（title）",
+                lambda: self.page.locator("title").text_content(timeout=5000),
+            ) or ""
         except Exception:
             # ⚠ 不要再退回 ``page.title()``：它没有超时，卡住就是永久阻塞
             return ""
@@ -738,8 +783,10 @@ class Douyin:
         last: Exception | None = None
         for attempt in range(retries + 1):
             try:
-                self._mark_step(f"打开页面 {url[:60]}")
-                self.page.goto(url, wait_until=wait, timeout=timeout)
+                self._guarded(
+                    f"打开页面 {url[:60]}",
+                    self.page.goto, url, wait_until=wait, timeout=timeout,
+                )
                 return
             except Exception as e:
                 last = e
@@ -851,7 +898,7 @@ class Douyin:
                 cursor[0] += 1
                 raw = ""
                 try:
-                    raw = r.text()
+                    raw = self._guarded("读接口响应体", r.text)
                 except Exception:
                     pass
                 try:
@@ -874,8 +921,7 @@ class Douyin:
 
         self.page.on("response", on_resp)
         try:
-            self._mark_step(f"执行抓取动作 {parts[0][:50]}")
-            action()
+            self._guarded(f"执行抓取动作 {parts[0][:50]}", action)
             # 预热钩子：比如「等搜索结果页出来 → 点『用户』tab」
             if mid_hook:
                 try:

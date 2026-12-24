@@ -214,3 +214,44 @@ def test_步骤看门狗记下当前步骤():
 def test_步骤看门狗在对象残缺时也不崩():
     d = Douyin.__new__(Douyin)     # 没跑 __init__
     d._mark_step("随便")            # 不能抛
+
+
+# ============================================================
+# 5. 看门狗不能误报（2026-12-24 实测踩到）
+# ============================================================
+
+def test_调用正常返回后时间戳要刷新():
+    """⚠ 第一版只在调用**前**打标记 → 返回后时间戳还是旧的
+    → 后面某段没打标记的慢操作会被算到上一次那个步骤头上
+    → **指错了地方**（实测把「读页面正文」报成卡死点，
+       而那次 inner_text 的超时一次都没触发 → 它根本没卡）。"""
+    d = Douyin.__new__(Douyin)
+    d._step = ""
+    d._step_at = 0.0
+    d._lead = ""
+
+    d._guarded("读页面正文", lambda: "正文")
+    # 名字留着当上下文
+    assert d._step == "读页面正文"
+    # 但时间戳必须是**现在**（不是调用前那一刻）
+    assert d._step_at > 0
+
+
+def test_看门狗只在真的卡住时才报():
+    """连续几个正常调用之后，时间戳不能停在很早的地方"""
+    d = Douyin.__new__(Douyin)
+    d._step = ""
+    d._step_at = 0.0
+    d._lead = ""
+    import time as _t
+    for i in range(3):
+        d._guarded(f"步骤{i}", lambda: None)
+    assert _t.time() - d._step_at < 5, \
+        "正常调用之后时间戳必须被刷新（否则看门狗会把旧步骤当成卡死）"
+
+
+def test_记录当前线索():
+    d = Douyin.__new__(Douyin)
+    d._lead = ""
+    d.set_current_lead("dy_abc 某某")
+    assert d._lead == "dy_abc 某某"
