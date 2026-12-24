@@ -320,6 +320,7 @@ class OutreachStore:
         min_score: float = 0.0,
         sort_by: str = "recent",
         since: str = "",
+        until: str = "",
     ) -> list[dict]:
         """取待触达的线索
 
@@ -376,6 +377,16 @@ class OutreachStore:
         if since:
             sql.append(" AND created_at >= ?")
             params.append(since)
+
+        # ⚠ 上界（2026-12-24）：只处理这个时间点**之前**创建的线索
+        #
+        # 为什么需要：用户批的是「只发近 3 天的那一批」，
+        # 而排序是「最近优先」+ 新线索持续进来
+        # → 每轮挑的都是新线索 → **老积压永远排不上**（饥饿）。
+        until = str(until or "").strip()
+        if until:
+            sql.append(" AND created_at < ?")
+            params.append(until)
 
         # ⚠ 私信通道临时不可用时（额度用完 / 平台限流），那条线索会退回 pending。
         #

@@ -1140,6 +1140,7 @@ class OutreachWorker:
             # 本轮临时覆盖排序方式，留空用配置里的
             sort_by=str(sort_by or o.sort_by or "recent"),
             since=self._touch_since(),
+            until=self._touch_until(),
         )
         dedupe_days = int(o.dedupe_days or 30)
 
@@ -1802,6 +1803,21 @@ class OutreachWorker:
         return str(
             getattr(self.cfg.outreach, "touch_since", "") or "").strip()
 
+    def _touch_until(self) -> str:
+        """本轮的「只要这个时间点之前的线索」限制（空 = 不限）
+
+        ⚠ 指定了抖音号（only）时**不生效** —— 同 ``_touch_since``。
+
+        为什么需要（2026-12-24 实测）：
+        用户批的是「只发近 3 天的那一批」，但排序是「最近优先」
+        且新线索持续进来 → 每轮挑的都是新线索 → **老积压永远排不上**
+        （实测老积压一小时一条没动）。
+        """
+        if getattr(self, "_only_set", None):
+            return ""
+        return str(
+            getattr(self.cfg.outreach, "touch_until", "") or "").strip()
+
     def _promote_hot_leads(self, picked: list[dict], idx: int) -> int:
         """把「新进来的线索」换到当前这条前面（连续模式）
 
@@ -1829,6 +1845,7 @@ class OutreachWorker:
                 min_score=float(getattr(o, "min_score", 0) or 0),
                 sort_by=str(o.sort_by or "recent"),
                 since=self._touch_since(),
+                until=self._touch_until(),
             )
         except Exception as e:
             # ⚠ 这里不能静默：查询失败 = 插队功能整个失效，
