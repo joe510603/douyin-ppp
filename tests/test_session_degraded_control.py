@@ -66,6 +66,27 @@ class _FakePage:
     def title(self) -> str:
         return self._title
 
+    # ---- locator 接口（2026-12-24 加）----
+    #
+    # 生产代码读正文/标题改用 ``locator(...).inner_text(timeout=...)``：
+    # Playwright 的 ``page.evaluate()`` / ``page.title()`` **没有超时参数**，
+    # 页面主线程被卡住时会**永久阻塞** → 整轮触达卡死。
+    # locator 的超时是客户端判的，页面再卡也会按时抛出来。
+    #
+    # 所以这个假页面也得有 locator，不然测不到真实路径。
+    # （要读的是**当前**的 _body/_title —— _FakeDouyin._goto 会按页面改它们）
+    def locator(self, selector: str):
+        page = self
+
+        class _Loc:
+            def inner_text(self, timeout: int = 0) -> str:
+                return page._body if selector == "body" else ""
+
+            def text_content(self, timeout: int = 0) -> str:
+                return page._title if selector == "title" else ""
+
+        return _Loc()
+
     def wait_for_timeout(self, _ms: int) -> None:
         return None
 

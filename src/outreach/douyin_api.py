@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import pathlib
 import random
+import threading
 import time
 import urllib.parse
 from typing import Any, Callable, Optional
@@ -371,8 +372,73 @@ class Douyin:
         # 以前两者都当成「没作品」→ 私信消耗线索 + 永久标记。
         # 现在只有 empty 才允许私信；failed 抛 WorksUnreachable 退回队列。
         self.last_works_fetch: dict = {"status": "", "detail": ""}
+        # ---- 「卡在哪一步」看门狗（2026-12-24 加）----
+        #
+        # 为什么需要：Playwright 同步 API 里有几个调用**没有超时**
+        #   · ``page.evaluate(...)`` —— 等页面主线程返回；页面主线程被卡住就**永久阻塞**
+        #   · ``page.title()``      —— 同上
+        #   · ``Response.text()``   —— 等响应体到齐；服务端挂着就**永久阻塞**
+        # 实测（2026-12-24 夜里 3 次）：批量那一轮每次都停在
+        # 「对照账号正常渲染」之后 → 定位到 ``resolve_by_sec_uid`` 里面，
+        # 但到底是哪个调用卡住，日志里看不出来 → 只能等 35 分钟看门狗重启。
+        #
+        # 所以这里记下「当前正在做哪一步」，另开一个线程每 15 秒报一次
+        # 「这一步已经 X 秒没回来」→ 下次再卡，**日志里直接写着是哪一步**。
+        self._step = ""
+        self._step_at = time.time()
+        self._step_watchdog: threading.Thread | None = None
         try:
             page.on("response", self._on_decision)
+        except Exception:
+            pass
+        self._start_step_watchdog()
+
+    # ================================================================
+    # 「卡在哪一步」看门狗
+    # ================================================================
+
+    def _start_step_watchdog(self) -> None:
+        def _watch() -> None:
+            while True:
+                try:
+                    time.sleep(15)
+                    step = self._step
+                    if not step:
+                        continue
+                    elapsed = time.time() - self._step_at
+                    if elapsed >= 60:
+                        # 每 30 秒报一次（别刷屏）
+                        self.log(
+                            f"  ⏳ 浏览器这一步已经 {int(elapsed)} 秒没回来：{step}"
+                        )
+                        # 重置计时：继续等，但让「多久了」继续往上走
+                        self._step_at = time.time() - 45
+                except Exception:
+                    return
+
+        try:
+            self._step_watchdog = threading.Thread(
+                target=_watch, name="dy-step-watchdog", daemon=True)
+            self._step_watchdog.start()
+        except Exception:
+            self._step_watchdog = None
+
+    def _mark_step(self, step: str) -> None:
+        """标记「现在在做哪一步」（给看门狗用）"""
+        try:
+            self._step = step
+            self._step_at = time.time()
+        except Exception:
+            pass
+
+    def _log_safe(self, msg: str) -> None:
+        """打日志 —— 但**绝不能**因为打日志失败而把异常处理本身搞崩
+
+        （有些场景是用 ``Douyin.__new__`` 造的半成品对象，压根没跑 ``__init__``，
+        那时 ``self.log`` 根本不存在。）
+        """
+        try:
+            self.log(msg)
         except Exception:
             pass
 
@@ -435,9 +501,39 @@ class Douyin:
             return None
 
     def _body_text(self) -> str:
+        """页面正文 —— ⚠ 必须有超时（2026-12-24）
+
+        原来写的是 ``page.evaluate("document.body ? document.body.innerText : ''")``，
+        而 Playwright 同步 API 的 ``evaluate()`` **没有超时参数**：
+        它要等页面主线程返回；抖音的降级壳页/卡住的页面会让主线程一直不返回
+        → 这个调用**永久阻塞** → 整轮触达停在那一条上
+        （实测 2026-12-24 夜里 3 次，每次 35 分钟）。
+
+        改用 ``locator.inner_text(timeout=...)``：
+        超时是**客户端**判的，页面再卡也会按时抛 TimeoutError
+        → 这里吞掉返回空串 → 上层判「页面没渲染出来」
+        → 这条退回队列，**整轮继续**（而不是卡死）。
+        """
+        self._mark_step("读页面正文（inner_text）")
         try:
-            return self.page.evaluate("document.body ? document.body.innerText : ''") or ""
+            return self.page.locator("body").inner_text(timeout=8000) or ""
+        except Exception as e:
+            # ⚠ 这里不能直接用 self.log：异常处理本身再抛一次就很难看了
+            self._log_safe(f"  ⚠️ 读页面正文超时/失败（{str(e).splitlines()[0][:60]}）")
+            return ""
+
+    def _page_title(self) -> str:
+        """页面标题 —— 同样**必须**有超时
+
+        ``page.title()`` 也没有超时参数（它要等页面主线程返回）。
+        改用 ``locator.text_content(timeout=...)``：超时是客户端判的，
+        页面再卡也会按时抛 → 这里吞掉返回空串。
+        """
+        self._mark_step("读页面标题（title）")
+        try:
+            return self.page.locator("title").text_content(timeout=5000) or ""
         except Exception:
+            # ⚠ 不要再退回 ``page.title()``：它没有超时，卡住就是永久阻塞
             return ""
 
     def _session_broken(self) -> bool:
@@ -490,7 +586,7 @@ class Douyin:
             self.page.wait_for_timeout(900)
             body = self._body_text() or ""
             try:
-                title = self.page.title() or ""
+                title = self._page_title()
             except Exception:
                 title = ""
             degraded = (
@@ -536,7 +632,7 @@ class Douyin:
         #   触达动不动就停下来叫人。而「验证码中间页」这五个字
         #   是抖音这个中间页的专属名，正常页面上不会出现。
         try:
-            title = self.page.title() or ""
+            title = self._page_title()
         except Exception:
             title = ""
         try:
@@ -642,6 +738,7 @@ class Douyin:
         last: Exception | None = None
         for attempt in range(retries + 1):
             try:
+                self._mark_step(f"打开页面 {url[:60]}")
                 self.page.goto(url, wait_until=wait, timeout=timeout)
                 return
             except Exception as e:
@@ -677,6 +774,27 @@ class Douyin:
         return out
 
     # 抓响应：先挂监听 → 执行动作 → 边等边解析，直到某条响应满足 expect
+    @staticmethod
+    def _body_ready(r: Response) -> bool:
+        """这个响应的体到齐了没？（没到齐就读会**永久阻塞**）
+
+        Playwright 的 ``Response.text()`` 没有超时参数，而同步 API 里
+        ``Response.finished()`` 是**阻塞**的（它等的就是体到齐），
+        不能拿来轮询。
+
+        所以这里读它内部的完成标志（``_finished_future.done()``）——
+        那是**非阻塞**的。拿不到这个信息时保守地返回 True
+        （保持原来的行为，不因为版本差异引入新问题）。
+        """
+        impl = getattr(r, "_impl_obj", None)
+        fut = getattr(impl, "_finished_future", None)
+        if fut is None:
+            return True
+        try:
+            return bool(fut.done())
+        except Exception:
+            return True
+
     def _capture(self, url_part, action: Callable[[], None], timeout: int = 9000,
                  expect: Callable[[dict], bool] | None = None, settle: int = 600,
                  mid_hook: Optional[Callable[[], None]] = None,
@@ -717,6 +835,19 @@ class Douyin:
         def drain() -> None:
             while cursor[0] < len(hits):
                 r = hits[cursor[0]]
+                # ⚠ 响应体没到齐**不要读**（2026-12-24）
+                #
+                # ``Response.text()`` 会等响应体**完整到齐**才返回，
+                # 而它**没有超时** —— 服务端把头发了、体一直挂着，
+                # 这个调用就**永久阻塞**（实测：批量那一轮卡在这里过）。
+                #
+                # 读之前先问一句「到齐了没」：
+                #   · 到齐了 → 正常读
+                #   · 没到齐 → 先跳过（cursor 不前进），下一轮再读；
+                #     要是它一直不到齐，捕获循环会按自己的 timeout 结束
+                #     → 这条线索失败退回队列，**整轮继续**（而不是卡死）。
+                if not self._body_ready(r):
+                    break
                 cursor[0] += 1
                 raw = ""
                 try:
@@ -743,6 +874,7 @@ class Douyin:
 
         self.page.on("response", on_resp)
         try:
+            self._mark_step(f"执行抓取动作 {parts[0][:50]}")
             action()
             # 预热钩子：比如「等搜索结果页出来 → 点『用户』tab」
             if mid_hook:
@@ -1440,6 +1572,7 @@ class Douyin:
         sec_uid = str(sec_uid or "").strip()
         if not sec_uid:
             return None
+        self._mark_step(f"定位用户 {sec_uid[:20]}")
         self.ensure_login()
         self.log(f"  已有 sec_uid，跳过搜索，直接开主页：{sec_uid[:20]}…")
 
@@ -1681,6 +1814,7 @@ class Douyin:
         ``after_open``：页面打开后立刻执行的回调（用来判断账号还在不在），
         在里面抛异常可以**提前中断**，省掉等接口的十几秒。
         """
+        self._mark_step(f"抓作品列表 {sec_uid[:20]}")
         self.ensure_login()
         url = f"{DOUYIN}/user/{sec_uid}"
 
@@ -2429,7 +2563,7 @@ class Douyin:
             # 又被当成「私信被限流」→ 停掉整个触达，还发了一张
             # 自相矛盾的红卡片（「原因：私信被限；怎么办：评论被静默吞」）。
             body = self._body_text() or ""
-            title = self.page.title() or ""
+            title = self._page_title()
             if "验证" in title or "验证码" in title or "用户不存在" in body \
                     or len(body.strip()) < 60:
                 return None, (

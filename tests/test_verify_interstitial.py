@@ -57,6 +57,20 @@ class _FakePage:
     def title(self):
         return self._title
 
+    def locator(self, selector="body"):
+        # 生产代码读正文/标题用 locator（带超时），
+        # Playwright 的 evaluate()/title() 没有超时参数，页面卡住会永久阻塞。
+        page = self
+
+        class _Loc:
+            def inner_text(self, timeout=0):
+                return page._body if selector == "body" else ""
+
+            def text_content(self, timeout=0):
+                return page._title if selector == "title" else ""
+
+        return _Loc()
+
     def inner_text(self, _selector="body"):
         return self._body
 
