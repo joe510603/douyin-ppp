@@ -2713,6 +2713,33 @@ class Douyin:
             return False
         return "私密账号" in body
 
+    def _classify_dm_input_failure(self):
+        """「私信输入框没渲染出来」→ 判定**是谁的问题**
+
+        ⚠ 这两种必须分开（2026-12-24 实测截图证据）：
+          · **对方是私密账号** → 主页显示「私密账号 / 发起关注请求，
+            通过后即可查看该账号内容」→ 点「私信」只弹出消息面板、
+            **不打开会话** → 输入框永远不会出现 → 我们**永远发不出去**
+            → 归类为「对方侧」（DM_FAIL_TARGET）→ 跳过这条，不停手。
+          · **我们环境的问题**（无头模式、验证码中间页…）→ 归类为
+            ``DM_FAIL_ENV`` → 退回队列等重试。
+
+        以前这里一刀切报「无头模式下常见，必须用有头模式跑」→
+        私密账号被当成「我们环境的错」→ 退回队列**反复重试**
+        （实测一天 26 次失败全是这一种），白花时间还加重风控。
+
+        ⚠ 误判方向不对称：
+          把「对方的问题」当成「环境问题」→ 白重试（浪费，不丢线索）；
+          把「环境的问题」当成「对方的问题」→ **直接跳过 = 静默丢线索**。
+          所以拿不准时要往「环境问题」那边偏。
+        """
+        if self.is_private_account:
+            return None, (
+                "对方是私密账号（主页显示「私密账号」，需先关注才能查看）"
+                "—— 私信发不出去，这条跳过"
+            ), DM_FAIL_TARGET
+        return None, "私信输入框没渲染出来（无头模式下常见，必须用有头模式跑）", DM_FAIL_ENV
+
     def open_dm(self, sec_uid: str):
         """打开某人的私信面板，返回 (输入框元素, 失败原因, 失败分类)。
 
@@ -2779,7 +2806,10 @@ class Douyin:
                     continue
             self.page.wait_for_timeout(500)
         self._shot("no_dm_input")
-        return None, "私信输入框没渲染出来（无头模式下常见，必须用有头模式跑）", DM_FAIL_ENV
+        # ⚠ 「输入框没渲染」有**两种**完全不同的情况，必须分开：
+        #   对方是私密账号（永远发不出去）vs 我们环境的问题（可以重试）。
+        #   截图证据 + 详细说明见 ``_classify_dm_input_failure``。
+        return self._classify_dm_input_failure()
 
     def send_dm(self, sec_uid: str, text: str) -> dict:
         """给指定用户发一条私信。返回 {ok, msg, shot, kind}。
