@@ -1907,6 +1907,19 @@ class OutreachWorker:
         # 本轮「只处理这些抖音号」的名单（空 = 不限，见 run() 里的说明）
         only_set = getattr(self, "_only_set", set()) or set()
         skipped_by_only = 0
+        # ⚠ 私信额度与「今天因私信发不出去而退回过」的名单 ——
+        #   判据必须和「挑名单」那一步一致，否则两处标准打架
+        #   （挑的时候放过它、插队的时候又顶它上来 → 它白占名额，
+        #    真正能发的人被挤掉）。
+        try:
+            dm_left = self._dm_quota_left()
+        except Exception:
+            dm_left = 0
+        try:
+            dm_wait_today = self.st.dm_wait_display_ids_today()
+        except Exception:
+            dm_wait_today = set()
+        skipped_no_dm_promote = 0
 
         for ld in fresh:
             did = str(ld.get("display_id") or "")
@@ -1934,6 +1947,22 @@ class OutreachWorker:
             # 队列里真正能触达的人排在第 30 位，一轮都轮不到。
             if ld.get("outreach_status") == STATUS_NOT_FOUND:
                 continue
+            # ⚠⚠ 别插队「私信额度用完、注定失败」的人（2026-12-24 生产实测）
+            #
+            #   插队只看「谁更新」→ 这些号的 last_hit_at 最晚
+            #   （今天还在直播间被抓到）→ 每次都被顶到队头。
+            #   而它们**这轮根本发不出去**（没作品 + 私信额度用完 =
+            #   没有任何动作能发出去）→ 每轮第一个就去开主页搜人，
+            #   最后又退回队列 → **白花 30 秒，还把真正能发的人挤掉了**。
+            #
+            #   实测：批次里 #1835（有作品、能留言）一直排不上，
+            #   因为每轮都被 last_hit_at 更晚、但注定失败的 Chills 插队顶掉。
+            #
+            #   判据要和「挑名单」那一步**完全一致**（同一天的事实），
+            #   否则两处标准不一致，就会互相打架。
+            if dm_left <= 0 and str(did) in dm_wait_today:
+                skipped_no_dm_promote += 1
+                continue
             # 30 天内真的发出去过的不再打扰
             try:
                 if self.st.recent_touch_days(did, dedupe_days):
@@ -1954,9 +1983,13 @@ class OutreachWorker:
             )
             if skipped_by_only:
                 self.log(f"     （另有 {skipped_by_only} 条不在本轮指定名单里，没插队）")
+            if skipped_no_dm_promote:
+                self.log(f"     （另有 {skipped_no_dm_promote} 条私信额度用完，这轮发不出去，没插队）")
             return 1
         if skipped_by_only:
             self.log(f"  ⏫ 插队已跳过 {skipped_by_only} 条（不在本轮指定的名单里）")
+        if skipped_no_dm_promote:
+            self.log(f"  ⏫ 插队已跳过 {skipped_no_dm_promote} 条（私信额度用完，这轮发不出去）")
         return 0
 
     def _post_with_human_help(self, dy: Douyin, aweme_id: str, text: str,
